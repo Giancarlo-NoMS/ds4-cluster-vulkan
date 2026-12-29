@@ -1,0 +1,113 @@
+// vk_kv_fp8_quantize.comp — in-place E4M3FN round-trip of the non-RoPE
+// prefix of KV rows.
+//
+// Mirrors Metal kernel_dsv4_fp8_kv_quantize_f32: one workgroup of
+// 64 threads per row; per 64-element chunk of the non-RoPE prefix, the
+// block max |v| drives a power-of-two scale (exp2(ceil(log2(amax/448)))),
+// every value is clamped to ±448, quantized to the nearest E4M3FN grid
+// value (binary search over indices 0..126, RNE tie-break to even), and
+// the DEQUANTIZED value is stored back as float (FP8 KV-cache semantics
+// with float-addressable buffers). The RoPE tail is copied verbatim (a
+// no-op here since the buffer is in-place).
+//
+// Tail guard: unlike the Metal original (which reads/writes the full
+// 64-wide chunk unconditionally — only safe when n_nope % 64 == 0), the
+// last partial chunk is bounds-checked; out-of-range lanes contribute 0
+// to the block max and write nothing (same convention as the store
+// kernel and its CPU oracle). Bit-identical to Metal for multiples of 64
+// (the DS4F shapes 448/384).
+//
+// Reduction: 64 lanes = 2 waves; wave-local subgroupMax + a 2-entry
+// shared array for the cross-wave combine (max is order-independent, so
+// this is bit-identical to Metal's stride-32 threadgroup tree).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(buffer_reference, std430) buffer Bf32w { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    Bf32w x;        // f32 [n_tok][head_dim], in-place
+    uint head_dim;
+    uint n_tok;
+    uint n_rot;
+    uint pad;
+} pc;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+shared float smax[2];
+
+/* E4M3FN grid value at index i (0..127): exp field i>>3 (bias 7, 0 =>
+ * subnormal with 2^-9 steps), mantissa i&7. */
+float e4m3fn_value(int i) {
+    const int e = (i >> 3) & 0x0f;
+    const int m = i & 0x07;
+    if (e == 0) return float(m) * 0.001953125f;
+    return (1.0f + float(m) * 0.125f) * exp2(float(e - 7));
+}
+
+/* Nearest E4M3FN value with RNE tie-break (ties to even grid index),
+ * search restricted to indices 0..126 so the 480 sentinel never wins
+ * (the clamp at 448 keeps the search inside the finite range). */
+float e4m3fn_dequant(float x) {
+    const float sign = x < 0.0f ? -1.0f : 1.0f;
+    const float ax = min(abs(x), 448.0f);
+
+    int lo = 0;
+    int hi = 126;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) >> 1;
+        if (e4m3fn_value(mid) <= ax) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+
+    int best = lo;
+    if (best < 126) {
+        const float best_diff = abs(ax - e4m3fn_value(best));
+        const float next_diff = abs(ax - e4m3fn_value(best + 1));
+        if (next_diff < best_diff ||
+            (next_diff == best_diff && ((best + 1) & 1) == 0 && (best & 1) != 0)) {
+            best = best + 1;
+        }
+    }
+
+    return sign * e4m3fn_value(best);
+}
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    if (row >= pc.n_tok) return;
+
+    const uint n_nope = pc.head_dim - pc.n_rot;
+    const uint base = row * pc.head_dim;
+
+    /* per 64-element chunk: bounds-checked like the store kernel; OOB
+     * lanes contribute 0 to the block max and write nothing. */
+    for (uint off = 0u; off < n_nope; off += 64u) {
+        const uint idx = base + off + tid;
+        const bool inb = off + tid < n_nope;
+        const float v = inb ? pc.x.v[idx] : 0.0f;
+
+        const float wmax = subgroupMax(abs(v));
+        if (subgroupElect()) smax[gl_SubgroupID] = wmax;
+        barrier();
+
+        const float amax = max(max(smax[0], smax[1]), 1.0e-4f);
+        const float scale = exp2(ceil(log2(amax / 448.0f)));
+
+        if (inb) {
+            const float q = e4m3fn_dequant(clamp(v / scale, -448.0f, 448.0f)) * scale;
+            pc.x.v[idx] = q;
+        }
+
+        barrier(); /* smax reuse across chunks */
+    }
+    /* RoPE tail copy is a no-op (in-place). */
+}

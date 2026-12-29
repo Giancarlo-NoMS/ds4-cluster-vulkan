@@ -1,0 +1,58 @@
+// vk_qwen_wmma_coopmat.comp — standalone RDNA3 cooperative-matrix probe for
+// the Qwen prefill campaign.
+//
+// The runtime properties gate this shader: RADV PHOENIX must advertise
+// FP16 x FP16 -> FP32 at 16x16x16/subgroup scope.  Inputs and output use the
+// same padded row-major buffers as the FMA baseline.  Padding is zero-filled
+// by the host, so every cooperative tile is safe without edge divergence.
+
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_NV_explicit_typecast : require
+
+layout(buffer_reference, std430) readonly buffer RefF16 { float16_t v[]; };
+layout(buffer_reference, std430) writeonly buffer RefF32 { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF16 a;       // FP16 [Mp][Kp], row-major
+    RefF16 b;       // FP16 [Kp][Np], row-major
+    RefF32 c;       // FP32 [Mp][Np], row-major
+    uint m;         // logical rows
+    uint n;         // logical columns
+    uint k;         // logical reduction length
+    uint mp;        // padded rows, multiple of 16
+    uint np;        // padded columns, multiple of 16
+    uint kp;        // padded reduction length, multiple of 16
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> cm_a;
+coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> cm_b;
+coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cm_c;
+
+void main() {
+    const uint tile_col = gl_WorkGroupID.x;
+    const uint tile_row = gl_WorkGroupID.y;
+    const uint row0 = tile_row * 16u;
+    const uint col0 = tile_col * 16u;
+    const uint a0 = row0 * pc.kp;
+    const uint b0 = col0;
+
+    cm_c = coopmat<float, gl_ScopeSubgroup, 16, 16,
+                   gl_MatrixUseAccumulator>(0.0);
+    for (uint k0 = 0u; k0 < pc.kp; k0 += 16u) {
+        coopMatLoad(cm_a, pc.a.v, a0 + k0, pc.kp,
+                    gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(cm_b, pc.b.v, k0 * pc.np + b0, pc.np,
+                    gl_CooperativeMatrixLayoutRowMajor);
+        cm_c = coopMatMulAdd(cm_a, cm_b, cm_c);
+    }
+    coopMatStore(cm_c, pc.c.v, row0 * pc.np + col0, pc.np,
+                 gl_CooperativeMatrixLayoutRowMajor);
+}

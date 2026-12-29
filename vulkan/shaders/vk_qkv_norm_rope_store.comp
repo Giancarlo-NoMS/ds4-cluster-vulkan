@@ -1,0 +1,246 @@
+// vk_qkv_norm_rope_store.comp — decode-only triple fusion: Q/KV RMS norm +
+// KV RoPE tail (adjacent-pair affine mode) + FP8/raw finalizer in one
+// dispatch.
+//
+// Mirrors Metal kernel_dsv4_qkv_rms_norm_kv_rope_fp8_store_f32 exactly:
+//   - the Q/KV norm body is byte-identical to kernel_dsv4_qkv_rms_norm_f32_4;
+//   - the KV task continues with the shared adjacent-pair RoPE helper
+//     (ds4_rope_tail_pair_affine_row: pairs (r, r+1) for even r, theta with
+//     exponent r, YaRN corr_dims with i0 = r, freq_factor 1.0);
+//   - then a verbatim kernel_dsv4_kv_fp8_store_f32 body predicated to the
+//     first 64 lanes (barriers stay uniform across the whole threadgroup).
+// Grid (1, 2); 128 threads. The RoPE writes element pairs across lanes and
+// the store reads them per lane, hence the barriers between the stages.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 q_src;   // f32 [q_n]
+    RefF32 q_w;     // f32 [q_n]  (model map)
+    RefF32W q_dst;  // f32 [q_n]
+    RefF32 kv_src;  // f32 [kv_n]
+    RefF32 kv_w;    // f32 [kv_n] (model map)
+    RefF32W kv_dst; // f32 [kv_n], in-place rope + fp8
+    RefF32W raw;    // f32 ring [raw_cap][kv_n], f16-rounded row
+    uint q_n;
+    uint kv_n;
+    float eps;
+    uint n_dims;    // rotated dims (== store n_rot)
+    uint n_ctx_orig;
+    uint pos0;
+    float freq_base;
+    float freq_scale;
+    float ext_factor;
+    float attn_factor;
+    float beta_fast;
+    float beta_slow;
+    uint raw_row;
+    uint pad;
+} pc;
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+shared float ssum[32];
+shared float smax[4];
+
+/* ---- YaRN helpers (adjacent-pair mode: i0 is the even dim index) ---- */
+float yarn_ramp(const float low, const float high, const float i0) {
+    const float y = (i0 * 0.5f - low) / max(0.001f, high - low);
+    return 1.0f - min(1.0f, max(0.0f, y));
+}
+
+float yarn_corr_factor(const float n_rot, const float base) {
+    return float(pc.n_dims) * log(float(pc.n_ctx_orig) / (n_rot * 6.28318530718f))
+           / (2.0f * log(base));
+}
+
+/* ---- E4M3FN helpers (store stage) ---- */
+float e4m3fn_value(int i) {
+    const int e = (i >> 3) & 0x0f;
+    const int m = i & 0x07;
+    if (e == 0) return float(m) * 0.001953125f;
+    return (1.0f + float(m) * 0.125f) * exp2(float(e - 7));
+}
+
+float e4m3fn_dequant(float x) {
+    const float sign = x < 0.0f ? -1.0f : 1.0f;
+    const float ax = min(abs(x), 448.0f);
+    int lo = 0;
+    int hi = 126;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) >> 1;
+        if (e4m3fn_value(mid) <= ax) { lo = mid; } else { hi = mid - 1; }
+    }
+    int best = lo;
+    if (best < 126) {
+        const float best_diff = abs(ax - e4m3fn_value(best));
+        const float next_diff = abs(ax - e4m3fn_value(best + 1));
+        if (next_diff < best_diff ||
+            (next_diff == best_diff && ((best + 1) & 1) == 0 && (best & 1) != 0)) {
+            best = best + 1;
+        }
+    }
+    return sign * e4m3fn_value(best);
+}
+
+/* f32 -> f16 rounding -> f32 (RNE; RADV packHalf2x16 is RTZ, see plan.md). */
+float f16r(float x) {
+    uint bits = floatBitsToUint(x);
+    const uint sign = (bits >> 16) & 0x8000u;
+    const int e = int((bits >> 23) & 0xffu) - 127 + 15;
+    const uint m = bits & 0x7fffffu;
+    uint h;
+    if (((bits >> 23) & 0xffu) == 0xffu) {
+        h = sign | 0x7c00u | (m != 0u ? 0x200u : 0u);
+    } else if (e >= 0x1f) {
+        h = sign | 0x7c00u;
+    } else if (e <= 0) {
+        const uint sm = m | 0x800000u;
+        const int shift = 14 - e;
+        if (shift >= 25) {
+            h = sign;
+        } else {
+            uint r = sm >> shift;
+            const uint rem = sm & ((1u << shift) - 1u);
+            const uint hbit = 1u << (shift - 1);
+            if (rem > hbit || (rem == hbit && (r & 1u) != 0u)) r++;
+            h = sign | r;
+        }
+    } else {
+        h = (uint(e) << 10) | (m >> 13);
+        const uint rem = m & 0x1fffu;
+        if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) h++;
+        h = sign | h;
+    }
+    return unpackHalf2x16(h).x;
+}
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint task = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint nthreads = gl_WorkGroupSize.x;
+    if (row >= 1u || task > 1u) return;
+
+    if (tid < 32u) ssum[tid] = 0.0f;
+    barrier();
+
+    /* ---- stage 1: Q/KV RMS norm (both tasks) ---- */
+    const bool kv_task = task != 0u;
+    const uint n = kv_task ? pc.kv_n : pc.q_n;
+    const uint n4 = n / 4u;
+
+    RefF32 x = kv_task ? pc.kv_src : pc.q_src;
+    RefF32 w = kv_task ? pc.kv_w : pc.q_w;
+    RefF32W y = kv_task ? pc.kv_dst : pc.q_dst;
+
+    float sumf = 0.0f;
+    for (uint i = tid; i < n4; i += nthreads) {
+        const uint b = 4u * i;
+        const vec4 v = vec4(x.v[b + 0u], x.v[b + 1u], x.v[b + 2u], x.v[b + 3u]);
+        sumf += dot(v, v);
+    }
+    sumf = subgroupAdd(sumf);
+
+    barrier();
+    if (subgroupElect()) ssum[gl_SubgroupID] = sumf;
+    barrier();
+
+    /* Metal reads shmem[tiisg] — one slot per LANE (see vk_qkv_rms_norm). */
+    sumf = ssum[gl_SubgroupInvocationID];
+    sumf = subgroupAdd(sumf);
+
+    const float scale = 1.0f / sqrt(sumf / float(n) + pc.eps);
+
+    for (uint i = tid; i < n4; i += nthreads) {
+        const uint b = 4u * i;
+        const vec4 v = vec4(x.v[b + 0u], x.v[b + 1u], x.v[b + 2u], x.v[b + 3u]);
+        const vec4 wv = vec4(w.v[4u * i + 0u], w.v[4u * i + 1u],
+                             w.v[4u * i + 2u], w.v[4u * i + 3u]);
+        const vec4 o = (v * scale) * wv;
+        y.v[b + 0u] = o.x;
+        y.v[b + 1u] = o.y;
+        y.v[b + 2u] = o.z;
+        y.v[b + 3u] = o.w;
+    }
+
+    if (!kv_task) return;
+
+    /* ---- stage 2: KV RoPE tail, adjacent pairs, in-place ---- */
+    barrier();
+
+    const uint n_nope = pc.kv_n - pc.n_dims;
+
+    float dims0 = max(0.0f, floor(yarn_corr_factor(pc.beta_fast, pc.freq_base)));
+    float dims1 = min(float(pc.n_dims - 1),
+                      ceil(yarn_corr_factor(pc.beta_slow, pc.freq_base)));
+
+    const float theta_base = float(pc.pos0);
+    const float inv_ndims = -1.0f / float(pc.n_dims);
+
+    for (uint r = tid; r < pc.n_dims; r += nthreads) {
+        if ((r & 1u) != 0u) continue;
+        const float theta = theta_base * exp2(inv_ndims * float(r) * log2(pc.freq_base));
+
+        /* YaRN (freq_factor = 1.0) */
+        const float theta_interp = pc.freq_scale * theta;
+        float th = theta_interp;
+        float mscale = pc.attn_factor;
+        if (pc.ext_factor != 0.0f) {
+            const float ramp_mix = yarn_ramp(dims0, dims1, float(r)) * pc.ext_factor;
+            th = theta_interp * (1.0f - ramp_mix) + theta * ramp_mix;
+            mscale *= 1.0f + 0.1f * log(1.0f / pc.freq_scale);
+        }
+        float cos_theta = cos(th) * mscale;
+        float sin_theta = sin(th) * mscale;
+
+        const uint j0 = n_nope + r;
+        const uint j1 = j0 + 1u;
+        const float x0 = y.v[j0];
+        const float x1 = y.v[j1];
+        y.v[j0] = x0 * cos_theta - x1 * sin_theta;
+        y.v[j1] = x0 * sin_theta + x1 * cos_theta;
+    }
+
+    /* ---- stage 3: FP8/raw finalizer (first 64 lanes only; barriers
+     * stay uniform across the whole threadgroup) ---- */
+    barrier();
+
+    const uint head_dim = pc.kv_n;
+    const uint raw_base = pc.raw_row * head_dim;
+
+    for (uint off = 0u; off < n_nope; off += 64u) {
+        const uint idx = off + (tid & 63u);
+        const float v = (tid < 64u && idx < n_nope) ? y.v[idx] : 0.0f;
+
+        const float wmax = subgroupMax(abs(v));
+        if (subgroupElect()) smax[gl_SubgroupID] = wmax;
+        barrier();
+
+        float amax = 1.0e-4f;
+        for (uint s = 0u; s < gl_NumSubgroups; s++) amax = max(amax, smax[s]);
+        const float fp8_scale = exp2(ceil(log2(amax / 448.0f)));
+
+        if (tid < 64u && idx < n_nope) {
+            const float q = e4m3fn_dequant(clamp(v / fp8_scale, -448.0f, 448.0f)) * fp8_scale;
+            y.v[idx] = q;
+            pc.raw.v[raw_base + idx] = f16r(q);
+        }
+
+        barrier();
+    }
+
+    if (tid < 64u) {
+        for (uint i = n_nope + (tid & 63u); i < head_dim; i += 64u) {
+            pc.raw.v[raw_base + i] = f16r(y.v[i]);
+        }
+    }
+}

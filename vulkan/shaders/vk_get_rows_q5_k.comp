@@ -1,0 +1,66 @@
+// Qwen4Exp Q5_K embedding row gather, token-major.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+struct block_q5_k {
+    uint16_t d;
+    uint16_t dmin;
+    uint8_t scales[12];
+    uint8_t qh[32];
+    uint8_t qs[128];
+};
+layout(buffer_reference, std430) readonly buffer RefQ5K { block_q5_k b[]; };
+layout(buffer_reference, std430) readonly buffer RefI32 { int v[]; };
+layout(buffer_reference, std430) buffer RefF32 { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefQ5K src;
+    RefI32 tokens;
+    RefF32 dst;
+    uint n_vocab;
+    uint n_tokens;
+    uint n_embd;
+    uint token_blocks;
+} pc;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+float f16_bits(uint16_t bits) { return unpackFloat2x16(uint(bits)).x; }
+
+void main() {
+    const uint block = gl_WorkGroupID.x;
+    const uint token_i = gl_WorkGroupID.y;
+    const uint lane = gl_LocalInvocationID.x;
+    if (token_i >= pc.n_tokens || block >= pc.token_blocks) return;
+    const int token = pc.tokens.v[token_i];
+    if (token < 0 || uint(token) >= pc.n_vocab) return;
+
+    const uint in_block = lane;
+    const uint group = in_block / 32u;
+    const uint lane32 = in_block & 31u;
+    const block_q5_k b = pc.src.b[uint(token) * pc.token_blocks + block];
+    uint sc;
+    uint mn;
+    if (group < 4u) {
+        sc = uint(b.scales[group] & 63u);
+        mn = uint(b.scales[group + 4u] & 63u);
+    } else {
+        sc = uint(b.scales[group + 4u] & 15u) |
+             (uint(b.scales[group - 4u] >> 6u) << 4u);
+        mn = uint(b.scales[group + 4u] >> 4u) |
+             (uint(b.scales[group] >> 6u) << 4u);
+    }
+    const uint ql = (group >> 1u) * 32u + lane32;
+    const uint qshift = (group & 1u) * 4u;
+    const uint q4 = (uint(b.qs[ql]) >> qshift) & 15u;
+    const uint q5 = q4 + ((uint(b.qh[lane32]) & (1u << group)) != 0u ? 16u : 0u);
+    const uint d = block * 256u + in_block;
+    if (d < pc.n_embd) {
+        pc.dst.v[token_i * pc.n_embd + d] =
+            f16_bits(b.d) * float(sc) * float(q5) -
+            f16_bits(b.dmin) * float(mn);
+    }
+}

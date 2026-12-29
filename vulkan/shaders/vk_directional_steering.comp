@@ -1,0 +1,50 @@
+// vk_directional_steering.comp — steering projection, mirror of Metal
+// kernel_dsv4_directional_steering_project_f32: per row,
+//   x[r][i] -= scale * (sum_j x[r][j] * dir[layer][j]) * dir[layer][i]
+// with an LDS power-of-two tree reduction (nth threads, nth a power of two).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32W x;      // f32 [rows][width]
+    RefF32 dir;     // f32 [(layer+1)][width]
+    uint width;
+    uint rows;
+    uint layer;
+    float scale;
+} pc;
+
+layout(local_size_x_id = 0) in;
+
+shared float scratch[256];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint nth = gl_WorkGroupSize.x;
+    if (row >= pc.rows || pc.width == 0u) return;
+
+    const uint xb = row * pc.width;
+    const uint db = pc.layer * pc.width;
+
+    float sum = 0.0f;
+    for (uint i = tid; i < pc.width; i += nth) {
+        sum += pc.x.v[xb + i] * pc.dir.v[db + i];
+    }
+    scratch[tid] = sum;
+    barrier();
+
+    for (uint step = nth >> 1u; step > 0u; step >>= 1u) {
+        if (tid < step) scratch[tid] += scratch[tid + step];
+        barrier();
+    }
+
+    const float coeff = pc.scale * scratch[0];
+    for (uint i = tid; i < pc.width; i += nth) {
+        pc.x.v[xb + i] -= coeff * pc.dir.v[db + i];
+    }
+}

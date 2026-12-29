@@ -1,0 +1,65 @@
+// vk_hc_output_weights.comp — HC output head, mirror of Metal
+// kernel_dsv4_output_hc_weights4 (2 threads per 4-float group): four
+// staged device-memory steps per group (scale, add base, sigmoid,
+// post-scale+eps) with explicit barriers. Grid = (n_hc/4) * n_tokens;
+// groups are independent.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 pre;      // f32 [n_tokens][n_hc]
+    RefF32 hc_scale; // f32 [3] (scale[0] used)
+    RefF32 hc_base;  // f32 [n_tokens][n_hc]
+    RefF32W dst;     // f32 [n_tokens][n_hc]
+    float post_scale;
+    float eps;
+    uint n_hc;
+    uint n_tokens;
+} pc;
+
+layout(local_size_x = 2, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint gid = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint n_groups = pc.n_hc / 4u;
+    if (n_groups == 0u || gid >= n_groups * pc.n_tokens) return;
+
+    const uint token = gid / n_groups;
+    const uint g4 = (gid % n_groups) * 4u;
+    const uint b = token * pc.n_hc + g4;
+
+    for (uint i = tid; i < 4u; i += 2u) {
+        pc.dst.v[b + i] = pc.pre.v[b + i] * pc.hc_scale.v[0];
+    }
+    barrier();
+    memoryBarrierBuffer();
+
+    for (uint i = tid; i < 4u; i += 2u) {
+        pc.dst.v[b + i] = pc.dst.v[b + i] + pc.hc_base.v[i];
+    }
+    barrier();
+    memoryBarrierBuffer();
+
+    if (tid == 0u) {
+        const vec4 x = vec4(pc.dst.v[b + 0u], pc.dst.v[b + 1u],
+                            pc.dst.v[b + 2u], pc.dst.v[b + 3u]);
+        const vec4 y = 1.0f / (1.0f + exp(-x));
+        pc.dst.v[b + 0u] = y.x; pc.dst.v[b + 1u] = y.y;
+        pc.dst.v[b + 2u] = y.z; pc.dst.v[b + 3u] = y.w;
+    }
+    barrier();
+    memoryBarrierBuffer();
+
+    if (tid == 0u) {
+        const vec4 x = vec4(pc.dst.v[b + 0u], pc.dst.v[b + 1u],
+                            pc.dst.v[b + 2u], pc.dst.v[b + 3u]);
+        const vec4 y = pc.post_scale * x + vec4(pc.eps);
+        pc.dst.v[b + 0u] = y.x; pc.dst.v[b + 1u] = y.y;
+        pc.dst.v[b + 2u] = y.z; pc.dst.v[b + 3u] = y.w;
+    }
+}

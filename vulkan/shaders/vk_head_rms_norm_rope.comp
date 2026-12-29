@@ -1,0 +1,106 @@
+// vk_head_rms_norm_rope.comp — fused per-head RMSNorm + DS4 YaRN RoPE.
+//
+// One Wave32 owns one (token, head) row.  The normalized row is staged in
+// LDS so the arithmetic matches the old two-dispatch path's f32 store/load
+// boundary, then the no-position prefix and adjacent rotary pairs are written
+// once to global memory.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(buffer_reference, std430) buffer RefF32 { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 x;
+    uint n_tok;
+    uint n_head;
+    uint head_dim;
+    uint n_dims;
+    uint pos;
+    uint n_ctx_orig;
+    uint inverse;
+    uint pad;
+    float freq_base;
+    float freq_scale;
+    float ext_factor;
+    float attn_factor;
+    float beta_fast;
+    float beta_slow;
+    float eps;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+shared float norm_row[512];
+
+float yarn_ramp(const float low, const float high, const float i0) {
+    const float y = (i0 * 0.5f - low) / max(0.001f, high - low);
+    return 1.0f - min(1.0f, max(0.0f, y));
+}
+
+float yarn_corr_factor(const float n_rot, const float base) {
+    return float(pc.n_dims) *
+           log(float(pc.n_ctx_orig) / (n_rot * 6.28318530718f)) /
+           (2.0f * log(base));
+}
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint rows = pc.n_tok * pc.n_head;
+    if (row >= rows || pc.head_dim == 0u || pc.head_dim > 512u ||
+        pc.n_dims == 0u || pc.n_dims > pc.head_dim ||
+        (pc.n_dims & 1u) != 0u) return;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint base = row * pc.head_dim;
+
+    float sum = 0.0f;
+    for (uint i = lane; i < pc.head_dim; i += 32u) {
+        const float v = pc.x.data[base + i];
+        sum += v * v;
+    }
+    sum = subgroupAdd(sum);
+    const float scale = 1.0f /
+        sqrt(sum / float(pc.head_dim) + pc.eps);
+    for (uint i = lane; i < pc.head_dim; i += 32u)
+        norm_row[i] = pc.x.data[base + i] * scale;
+    barrier();
+
+    const uint n_nope = pc.head_dim - pc.n_dims;
+    for (uint i = lane; i < n_nope; i += 32u)
+        pc.x.data[base + i] = norm_row[i];
+
+    const float dims0 = max(
+        0.0f, floor(yarn_corr_factor(pc.beta_fast, pc.freq_base)));
+    const float dims1 = min(
+        float(pc.n_dims - 1u),
+        ceil(yarn_corr_factor(pc.beta_slow, pc.freq_base)));
+    const uint token = row / pc.n_head;
+    const float theta_base = float(pc.pos + token);
+    const float inv_ndims = -1.0f / float(pc.n_dims);
+    const uint n_half = pc.n_dims / 2u;
+    for (uint r = lane; r < n_half; r += 32u) {
+        const uint rel_i0 = 2u * r;
+        const float theta = theta_base *
+            exp2(inv_ndims * float(rel_i0) * log2(pc.freq_base));
+        const float theta_interp = pc.freq_scale * theta;
+        float th = theta_interp;
+        float mscale = pc.attn_factor;
+        if (pc.ext_factor != 0.0f) {
+            const float ramp_mix =
+                yarn_ramp(dims0, dims1, float(rel_i0)) * pc.ext_factor;
+            th = theta_interp * (1.0f - ramp_mix) + theta * ramp_mix;
+            mscale *= 1.0f + 0.1f * log(1.0f / pc.freq_scale);
+        }
+        const float cos_theta = cos(th) * mscale;
+        float sin_theta = sin(th) * mscale;
+        if (pc.inverse != 0u) sin_theta = -sin_theta;
+
+        const uint j0 = n_nope + 2u * r;
+        const uint j1 = j0 + 1u;
+        const float x0 = norm_row[j0];
+        const float x1 = norm_row[j1];
+        pc.x.data[base + j0] = x0 * cos_theta - x1 * sin_theta;
+        pc.x.data[base + j1] = x0 * sin_theta + x1 * cos_theta;
+    }
+}

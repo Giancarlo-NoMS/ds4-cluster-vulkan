@@ -1,0 +1,14 @@
+// vk_add3.comp — dst = a + b + c (f32). Mirrors Metal kernel_add3_f32.
+#version 460
+#extension GL_EXT_buffer_reference : require
+layout(buffer_reference, std430) readonly buffer RefF32 { float data[]; };
+layout(buffer_reference, std430) buffer RefF32W { float data[]; };
+layout(push_constant, std430) uniform PC {
+    RefF32 a; RefF32 b; RefF32 c; RefF32W dst; uint n; uint pad[3];
+} pc;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    const uint i0 = gl_GlobalInvocationID.x;
+    if (i0 >= pc.n) return;
+    pc.dst.data[i0] = pc.a.data[i0] + pc.b.data[i0] + pc.c.data[i0];
+}

@@ -1,0 +1,44 @@
+// vk_mb_stream.comp — pure streaming bandwidth microbenchmark kernel
+// (tests/test_vk_microbench.c): measures the REAL DRAM roofline of the
+// target GPU with the backend's actual memory path (driver-allocated
+// HOST_VISIBLE spans, uvec4 128-bit loads). Not used by the engine.
+//
+// Grid (gx, 1, 1), 64 threads/workgroup. Each thread strides over the
+// uvec4 array with the full grid; mode 0 = read-only (sum into a
+// per-workgroup word to defeat DCE), mode 1 = copy (read + write).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(buffer_reference, std430) readonly buffer RefU32V4 { uvec4 v[]; };
+layout(buffer_reference, std430) buffer RefU32V4W { uvec4 v[]; };
+layout(buffer_reference, std430) buffer RefU32W { uint v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefU32V4 in_buf;
+    RefU32V4W out_buf;
+    RefU32W sums;
+    uint n_uvec4;     /* total uvec4 elements to touch */
+    uint mode;        /* 0 = read-only, 1 = copy */
+    uint pad0, pad1;
+} pc;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    const uint total = gl_NumWorkGroups.x * 64u;
+    uvec4 acc = uvec4(0u);
+    for (uint i = gid; i < pc.n_uvec4; i += total) {
+        const uvec4 v = pc.in_buf.v[i];
+        acc += v;
+        if (pc.mode == 1u) {
+            pc.out_buf.v[i] = v;
+        }
+    }
+    if (gl_LocalInvocationID.x == 0u) {
+        pc.sums.v[gl_WorkGroupID.x] =
+            acc.x ^ acc.y ^ acc.z ^ acc.w;
+    }
+}

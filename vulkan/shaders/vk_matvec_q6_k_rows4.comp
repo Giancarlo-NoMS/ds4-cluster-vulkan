@@ -1,0 +1,106 @@
+// Four-row Q6_K x F32 kernel for Wave32/GFX11.
+//
+// One 8-lane cluster owns an output row.  The four clusters in a Wave32
+// share the 256-value F32 activation in LDS, eliminating three redundant
+// activation reads while retaining the reference Q6 dequantization order.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+struct block_q6_k {
+    uint8_t ql[128];
+    uint8_t qh[64];
+    int8_t scales[16];
+    uint16_t d;
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ6K {
+    block_q6_k blocks[];
+};
+layout(buffer_reference, std430) readonly buffer RefF32 {
+    vec4 data[];
+};
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefQ6K w;
+    RefF32 x;
+    RefF32Out dst;
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+shared float sx[256];
+
+float f16_bits(uint16_t bits) {
+    return unpackFloat2x16(uint(bits)).x;
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint cluster = lane >> 3u;
+    const uint group = lane & 7u;
+    const uint row = gl_WorkGroupID.x * 4u + cluster;
+    const uint tok = gl_WorkGroupID.y;
+    const bool row_valid = row < pc.out_dim && tok < pc.n_tok;
+    const uint blocks_per_row = pc.in_dim / 256u;
+    const uint row_base = row * blocks_per_row;
+    const uint x_base = tok * pc.in_dim;
+    float sumf = 0.0f;
+
+    for (uint block = 0u; block < blocks_per_row; block++) {
+        const uint x_block = x_base + block * 256u;
+        for (uint i = lane; i < 256u; i += 32u) {
+            const uint e = x_block + i;
+            sx[i] = pc.x.data[e / 4u][e & 3u];
+        }
+        barrier();
+
+        if (row_valid) {
+            const uint wb = row_base + block;
+            const block_q6_k b = pc.w.blocks[wb];
+            const float d = f16_bits(b.d);
+            float local = 0.0f;
+            [[unroll]] for (uint j = 0u; j < 32u; j += 4u) {
+                const uint index = group * 32u + j;
+                [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                    const uint idx = index + k;
+                    const uint half_block = idx / 128u;
+                    const uint within = idx & 127u;
+                    const uint quarter = within / 32u;
+                    const uint pos = within & 31u;
+                    const uint ql_base = half_block * 64u +
+                                         (quarter & 1u) * 32u;
+                    const uint ql_byte = uint(b.ql[ql_base + pos]);
+                    const uint low = quarter < 2u
+                        ? ql_byte & 15u : ql_byte >> 4u;
+                    const uint high =
+                        (uint(b.qh[half_block * 32u + pos]) >>
+                         (quarter * 2u)) & 3u;
+                    const int q = int(low | (high << 4u)) - 32;
+                    const int sc = int(b.scales[idx / 16u]);
+                    local += d * float(sc * q) * sx[idx];
+                }
+            }
+            const float cluster_sum = subgroupClusteredAdd(local, 8u);
+            if (group == 0u) sumf += cluster_sum;
+        }
+        barrier();
+    }
+
+    if (row_valid && group == 0u)
+        pc.dst.data[tok * pc.out_dim + row] = sumf;
+}

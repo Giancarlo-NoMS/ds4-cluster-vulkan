@@ -1,0 +1,230 @@
+// vk_moe_down_tile_q4k_q8k.comp — routed Q4_K down projection with
+// expert-major token tiles (TILE_M=4, built by vk_moe_tile_build.comp) and
+// Q8_K mid activations.
+//
+// Same descriptor/push-constant contract as vk_moe_down_tile_q8k.comp
+// (down_tile_args_t), so the dispatcher reuses the existing gather/tile
+// build and the vk_moe_sum6_rowlist combine.  Math mirrors the CPU contract
+// ds4_vec_dot_q4_K_q8_K(): per 256-block,
+//   isum  = sum over the 8 groups of sc_val * sum_l q4*q8
+//   summs = sum over the 8 groups of m_val * (bsums[2g]+bsums[2g+1])
+//   partial += (y.d*w.d) * isum - (y.d*w.dmin) * summs
+// written as one fp32 partial per (token,slot) entry; the combine sums the
+// <=6 slot partials in slot order.
+//
+// Grid: (ceil(out_dim/(NR0*NSG)), ntiles); 64 threads = 2 wave32.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_NV_explicit_typecast : require
+
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) readonly buffer RefU8 { uint8_t v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+#define Q8K_BLOCK 292u
+#define Q4K_BLOCK 144u
+#define TILE_M    4u
+
+/* 96 B — MUST match down_tile_args_t in ds4_vulkan.c. */
+layout(push_constant, std430) uniform PC {
+    uint64_t down_base;   // device address VALUE of the first owned expert
+    uint64_t midq_addr;   // Q8_K mid blocks base address
+    RefF32W dst_slots;    // f32 [n_pairs][out_dim] per-entry partials
+    RefU32 entries;       // u32x4 [n_entries] {token, slot, expo, wbits}
+    RefU32 offsets;       // u32 [n_owned+1]
+    RefU32 tile_expert;   // u32 [ntiles] local owned expert id
+    RefU32 tile_entry0;   // u32 [ntiles] first entry of the tile
+    RefU32 tile_count;    // u32 [1] real tile count
+    uint ne00;            // expert_mid_dim (2048)
+    uint ne0;             // out_dim (4096)
+    uint nb01;            // down row bytes (144 * ne00/256)
+    uint nb02;            // down expert bytes (expert stride)
+    uint mid_row_bytes;   // Q8_K bytes per slot row ((ne00/256)*292)
+    uint mid_token_bytes; // Q8_K bytes per token (n_expert * mid_row_bytes)
+    uint n_tokens;
+    uint n_expert;
+} pc;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+/* q4_k_get_scale_min(k, scales) -> (sc, m) mirror of ds4.c:3518. */
+void q4ksm(uint k, RefU8 scales, out uint sc, out uint m) {
+    if (k < 4u) {
+        sc = uint(scales.v[k]) & 63u;
+        m  = uint(scales.v[k + 4u]) & 63u;
+    } else {
+        sc = (uint(scales.v[k + 4u]) & 0xFu) |
+             ((uint(scales.v[k - 4u]) >> 6u) << 4u);
+        m  = (uint(scales.v[k + 4u]) >> 4u) |
+             ((uint(scales.v[k]) >> 6u) << 4u);
+    }
+}
+
+/* Word-load variant of the same 6-bit extraction: the 12-byte scales
+ * array is read as three u32 words (the block is 4-aligned) and the fields
+ * are selected per group. */
+void q4ksm_words(uint g, uint w0, uint w1, uint w2, out uint sc, out uint m) {
+    const uint sh = 8u * (g & 3u);
+    if (g < 4u) {
+        sc = (w0 >> sh) & 63u;
+        m  = (w1 >> sh) & 63u;
+    } else {
+        sc = ((w2 >> sh) & 0xFu) | (((w0 >> sh) & 0xC0u) >> 2u);
+        m  = (((w2 >> sh) & 0xF0u) >> 4u) | (((w1 >> sh) & 0xC0u) >> 2u);
+    }
+}
+
+/* The 4 q4 values of one u32 word (low nibble for even groups, high for
+ * odd; byte order, not interleaved). */
+uint q4_word(uint w, uint shift) {
+    return (shift == 0u) ? (w & 0x0F0F0F0Fu)
+                         : ((w >> 4u) & 0x0F0F0F0Fu);
+}
+
+void main() {
+    const uint tile_id = gl_WorkGroupID.y;
+    if (tile_id >= pc.tile_count.v[0]) return;
+    const uint r0 = gl_WorkGroupID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sg = gl_SubgroupID;
+
+    const uint NSG = 2u;
+    const uint NR0 = 8u;
+    const uint first_row = (r0 * NSG + sg) * NR0;
+
+    const uint expo = pc.tile_expert.v[tile_id];
+    const uint e0 = pc.tile_entry0.v[tile_id];
+    const uint e1 = pc.offsets.v[expo + 1u];
+    const uint m = min(TILE_M, e1 - e0);
+
+    uint tok[TILE_M];
+    uint slot[TILE_M];
+    #pragma unroll
+    for (uint t = 0u; t < TILE_M; t++) {
+        tok[t] = 0u; slot[t] = 0u;
+        if (t < m) {
+            tok[t] = pc.entries.v[(e0 + t) * 4u + 0u];
+            slot[t] = pc.entries.v[(e0 + t) * 4u + 1u];
+        }
+    }
+
+    const uint nb = pc.ne00 / 256u;
+    const uint mid_q8_row = pc.mid_row_bytes;
+    const uint mid_q8_tok = pc.mid_token_bytes;
+
+    const uint ix = lane / 8u;              /* block cluster 0..3 */
+    const uint it = lane % 8u;              /* 32-group 0..7 */
+    const uint shift = (it & 1u) * 4u;
+    const uint byte_off = (it >> 1u) * 32u;
+
+    const uint64_t dbase = pc.down_base + uint64_t(expo) * pc.nb02 +
+                           (uint64_t)first_row * pc.nb01;
+
+    RefU32 midq = RefU32(pc.midq_addr);
+
+    float sumf[TILE_M][NR0];
+    #pragma unroll
+    for (uint t = 0u; t < TILE_M; t++)
+        for (uint r = 0u; r < NR0; r++) sumf[t][r] = 0.0f;
+
+    for (uint ib = ix; ib < nb; ib += 4u) {
+        const uint64_t dblk = dbase + uint64_t(ib) * Q4K_BLOCK;
+
+        /* activation block per tile entry (shared across the NR0 rows) */
+        uint xw[TILE_M][8];
+        float xd[TILE_M];
+        float xbs[TILE_M];
+        #pragma unroll
+        for (uint t = 0u; t < TILE_M; t++) {
+            xd[t] = 0.0f; xbs[t] = 0.0f;
+            #pragma unroll
+            for (uint i = 0u; i < 8u; ++i) xw[t][i] = 0u;
+            if (t < m) {
+                const uint64_t blk = uint64_t(tok[t]) * mid_q8_tok +
+                                     uint64_t(slot[t]) * mid_q8_row +
+                                     uint64_t(ib) * Q8K_BLOCK;
+                xd[t] = uintBitsToFloat(midq.v[uint(blk >> 2ul)]);
+                const uint qbase = uint((blk + 4u) >> 2ul) + 8u * it;
+                #pragma unroll
+                for (uint i = 0u; i < 8u; ++i) xw[t][i] = midq.v[qbase + i];
+                const uint bs_off = uint((blk + 260u) >> 2ul);
+                const uint bsw = midq.v[bs_off + it];
+                const int16_t b0 = int16_t(uint16_t(bsw & 0xffffu));
+                const int16_t b1 = int16_t(uint16_t(bsw >> 16u));
+                xbs[t] = float(b0) + float(b1);
+            }
+        }
+
+        for (uint row = 0u; row < NR0; row++) {
+            if (first_row + row >= pc.ne0) continue;
+            const uint64_t rbase = dblk + (uint64_t)row * pc.nb01;
+
+            const uint s0 = RefU32(rbase + 4u).v[0];
+            const uint s1 = RefU32(rbase + 8u).v[0];
+            const uint s2 = RefU32(rbase + 12u).v[0];
+            uint sc, mn;
+            q4ksm_words(it, s0, s1, s2, sc, mn);
+
+            int isum[TILE_M];
+            int jsum[TILE_M];
+            #pragma unroll
+            for (uint t = 0u; t < TILE_M; t++) { isum[t] = 0; jsum[t] = 0; }
+            #pragma unroll
+            for (uint cc = 0u; cc < 8u; ++cc) {
+                const uint w = RefU32(rbase + 16u + byte_off + cc * 4u).v[0];
+                const uint qv = q4_word(w, shift);
+                #pragma unroll
+                for (uint t = 0u; t < TILE_M; t++) {
+                    if (t >= m) continue;
+                    jsum[t] += dotPacked4x8EXT(int(qv), int(xw[t][cc]));
+                }
+            }
+            /* AUDIT-2026-10-07 §7.3: integer scale once per 32-group
+             * (|raw| <= 61440, * sc <= 63 fits int32), bit-identical to the
+             * canonical per-DP4 sc accumulation. */
+            #pragma unroll
+            for (uint t = 0u; t < TILE_M; t++) {
+                if (t >= m) continue;
+                isum[t] += jsum[t] * int(sc);
+            }
+
+            const uint dhw = RefU32(rbase).v[0];
+            const float dh_d = float(unpackFloat2x16(dhw).x);
+            const float dh_min = float(unpackFloat2x16(dhw).y);
+
+            #pragma unroll
+            for (uint t = 0u; t < TILE_M; t++) {
+                if (t >= m) continue;
+                const int bs = subgroupClusteredAdd(isum[t], 8u);
+                const float bm = subgroupClusteredAdd(
+                    float(int(mn)) * xbs[t], 8u);
+                if (it == 0u) {
+                    sumf[t][row] += (xd[t] * dh_d) * float(bs) -
+                                    (xd[t] * dh_min) * bm;
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint t = 0u; t < TILE_M; t++) {
+        if (t >= m) continue;
+        const uint out_base = (e0 + t) * pc.ne0;
+        #pragma unroll
+        for (uint row = 0u; row < NR0; row++) {
+            if (first_row + row >= pc.ne0) continue;
+            const float s = subgroupAdd(sumf[t][row]);
+            if (lane == 0u)
+                pc.dst_slots.v[out_base + first_row + row] = s;
+        }
+    }
+}

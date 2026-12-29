@@ -1,0 +1,202 @@
+// vk_moe_pair_swiglu_ot3_rowlist.comp — ROWLISTS v2 expert-major consumer
+// of vk_moe_gather_rowlist.comp (AUDIT-2026-08-18-prefill-eficiencias
+// §5.1/§6.2, fix I1).
+//
+// The math body is IDENTICAL to vk_moe_pair_swiglu_ot3.comp (same per-lane
+// assignment, same accumulation order, same subgroupAdd tree, same
+// SwiGLU+clamp tail) -> BIT-EXACT by construction. What changes is only
+// the WORK-ITEM DECOMPOSITION and the header:
+//   - grid (row_groups, n_pairs, 1) instead of (row_groups, n_tokens,
+//     n_expert): each workgroup.y is now an ENTRY of the dense list
+//     emitted by the gather, grouped by expert (expert-major). The
+//     ~n_tokens/n_experts consecutive entries of an expert are adjacent
+//     in the grid, so the expert's rows stream once from DRAM and the
+//     re-reads hit L2 (the I1 fix: 9.1 -> ~1.1 GB/layer for gate/up).
+//   - token/slot/expert_local/route_w come from the u32x4 entry, NOT from
+//     loading `selected` + `weights` per workgroup and NOT from the TP
+//     rebase/filter branch — the gather already applied the TP-EP
+//     ownership filter, so there are NO dead workgroups (audit I6) and no
+//     per-WG id load.
+//   - outputs are written at the SAME (token*n_expert+slot)*ne0 + row
+//     offsets as the baseline (needs n_expert), so dst_gate/dst_up/dst_mid
+//     layout is unchanged and the sum6 stage is untouched (phase 1).
+//
+// A workgroup = 2 wave32 simdgroups x 32 lanes, NR0=4 output rows per
+// wave (gate AND up) of one expert; lane streams the 32-elem IQ2_XXS
+// chunks of a 4096-wide row (66 B blocks, 16/row), fp32 accumulate, and
+// the tail writes mid[slot][row] = silu(gate)*up*route_weight (clamp).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_NV_explicit_typecast : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "iq2_tables.inc"
+
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+layout(buffer_reference, std430) buffer RefU32 { uint v[]; };
+
+/* 104 B push constants. MUST match pair_rl_args_t in ds4_vulkan.c. */
+layout(push_constant, std430) uniform PC {
+    uint64_t gate_base; /* device address VALUE of expert 0's gate rows */
+    uint64_t up_base;   /* device address VALUE of expert 0's up rows */
+    RefF32 x;           /* f32 [n_tokens][expert_in_dim] */
+    uint64_t x_raw;     /* raw address of x (unused; kept so the pointer
+                           layout matches the family of pair variants) */
+    RefF32W dst_gate;   /* f32 [n_tokens][n_expert][expert_mid_dim] */
+    RefF32W dst_up;     /* f32 [n_tokens][n_expert][expert_mid_dim] */
+    RefF32W dst_mid;    /* f32 [n_tokens][n_expert][expert_mid_dim] */
+    RefU32 entries;     /* u32 [n_entries][4] {token, slot, exp, wbits} */
+    RefU32 offsets;     /* u32 [n_owned+1]; offsets[n_owned] = n_entries */
+    uint ne00;          /* expert_in_dim (4096) */
+    uint ne0;           /* expert_mid_dim (2048) */
+    uint ne00_tok;      /* expert_in_dim * 4 (x token stride, bytes) */
+    uint nb01;          /* gate row bytes (66 * ne00/256) */
+    uint nb02;          /* gate expert bytes (expert stride) */
+    float clamp;
+    uint n_expert;      /* for the output offset (token*n_expert+slot) */
+    uint n_owned;       /* indices offsets[0..n_owned] (<= 256) */
+} pc;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    /* grid (row_groups, n_entries): x = row_group (each entry's row
+     * slices stream CONTIGUOUSLY, DRAM-friendly), y = entry. */
+    const uint entry_i = gl_WorkGroupID.y;
+    const uint r0 = gl_WorkGroupID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sg = gl_SubgroupID;
+
+    const uint NSG = 2u;
+    const uint NR0 = 16u;   /* 32 rows/WG: cuts the x re-read per
+        (entry,row_group) from 256 to 64 reads/token (measured: x was
+        9.2 GB/layer = the pair's dominant traffic, AUDIT OT-5.2). */
+    const uint first_row = (r0 * NSG + sg) * NR0;
+    const uint nb = pc.ne00 / 256u;         /* blocks per row */
+    const uint nb32 = nb * 8u;              /* 32-elem chunks */
+
+    /* Upper-bound grid (host does not know n_entries without a readback):
+     * grid.y = n_pairs; the gather wrote the total into offsets[n_owned]. */
+    if (entry_i >= pc.offsets.v[pc.n_owned]) return;
+
+    const uint token = pc.entries.v[entry_i * 4u + 0u];
+    const uint slot  = pc.entries.v[entry_i * 4u + 1u];
+    const uint expo  = pc.entries.v[entry_i * 4u + 2u];  /* local/owned */
+    const float route_w = uintBitsToFloat(pc.entries.v[entry_i * 4u + 3u]);
+
+    /* expert id already local and owned by the gather -> no branch, no
+     * dead workgroup, no `selected` load, no TP-EP filter. */
+    const uint64_t eoff = uint64_t(expo) * pc.nb02;
+    const uint64_t goff = pc.gate_base + eoff +
+                          (uint64_t)first_row * pc.nb01;
+    const uint64_t uoff = pc.up_base + eoff +
+                          (uint64_t)first_row * pc.nb01;
+
+    const uint ix = lane;
+
+    float sumg[16] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                       0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    float sumu[16] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                       0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+
+    for (uint ib32 = ix; ib32 < nb32; ib32 += 32u) {
+        float yl[32];
+        for (uint i = 0u; i < 32u; i++) {
+            yl[i] = pc.x.v[ib32 * 32u + i + token * (pc.ne00_tok >> 2u)];
+        }
+
+        const uint ibl = ib32 / 8u;         /* block within the row */
+        const uint ib = ib32 % 8u;          /* chunk within the block */
+        const uint qb = 2u + 8u * ib;       /* u16 offset of the 4 u16s */
+
+        for (uint row = 0u; row < NR0; row++) {
+            const uint64_t gb = goff + (uint64_t)ibl * 66u +
+                                (uint64_t)row * pc.nb01;
+            const uint64_t ub = uoff + (uint64_t)ibl * 66u +
+                                (uint64_t)row * pc.nb01;
+
+            RefU16 qg = RefU16(gb + qb);
+            RefU16 qu = RefU16(ub + qb);
+            RefU16 dg_ref = RefU16(gb);
+            RefU16 du_ref = RefU16(ub);
+
+            const uint aux32g = (uint(qg.v[2])) | (uint(qg.v[3]) << 16u);
+            const uint aux32u = (uint(qu.v[2])) | (uint(qu.v[3]) << 16u);
+            const float dg = float(unpackFloat2x16(uint(dg_ref.v[0])).x) *
+                             (0.5f + float(aux32g >> 28u));
+            const float du = float(unpackFloat2x16(uint(du_ref.v[0])).x) *
+                             (0.5f + float(aux32u >> 28u));
+
+            float sg_acc = 0.0f;
+            float su_acc = 0.0f;
+            const uint gidx0 = uint(qg.v[0]) & 0xffu;
+            const uint gidx1 = uint(qg.v[0]) >> 8u;
+            const uint gidx2 = uint(qg.v[1]) & 0xffu;
+            const uint gidx3 = uint(qg.v[1]) >> 8u;
+            const uint uidx0 = uint(qu.v[0]) & 0xffu;
+            const uint uidx1 = uint(qu.v[0]) >> 8u;
+            const uint uidx2 = uint(qu.v[1]) & 0xffu;
+            const uint uidx3 = uint(qu.v[1]) >> 8u;
+            #pragma unroll
+            for (uint l = 0u; l < 4u; ++l) {
+                const uint64_t gride = IQ2S_GRID[l == 0u ? gidx0 :
+                                                   (l == 1u ? gidx1 :
+                                                    (l == 2u ? gidx2 : gidx3))];
+                const uint64_t gride_u = IQ2S_GRID[l == 0u ? uidx0 :
+                                                     (l == 1u ? uidx1 :
+                                                      (l == 2u ? uidx2 : uidx3))];
+                const uint gride_lo = uint(gride);
+                const uint gride_hi = uint(gride >> 32u);
+                const uint gride_ulo = uint(gride_u);
+                const uint gride_uhi = uint(gride_u >> 32u);
+                const uint signg = IQ2S_KSIGNS[(aux32g >> (7u * l)) & 127u];
+                const uint signu = IQ2S_KSIGNS[(aux32u >> (7u * l)) & 127u];
+                #pragma unroll
+                for (uint j = 0u; j < 8u; ++j) {
+                    const uint gb = j < 4u ? gride_lo : gride_hi;
+                    const uint ub = j < 4u ? gride_ulo : gride_uhi;
+                    const uint sh = j < 4u ? 8u * j : 8u * (j - 4u);
+                    const int gv = int(bitfieldExtract(gb, int(sh), 8));
+                    const int uv = int(bitfieldExtract(ub, int(sh), 8));
+                    const uint mask = 1u << j;
+                    sg_acc += yl[8u * l + j] * float(gv) *
+                              ((signg & mask) != 0u ? -1.0f : 1.0f);
+                    su_acc += yl[8u * l + j] * float(uv) *
+                              ((signu & mask) != 0u ? -1.0f : 1.0f);
+                }
+            }
+            sumg[row] += dg * sg_acc;
+            sumu[row] += du * su_acc;
+        }
+    }
+
+    const uint out_base = (token * pc.n_expert + slot) * pc.ne0;
+    for (uint row = 0u; row < NR0 && first_row + row < pc.ne0; ++row) {
+        const float g = subgroupAdd(sumg[row]);
+        const float u = subgroupAdd(sumu[row]);
+        if (lane == 0u) {
+            pc.dst_gate.v[out_base + first_row + row] = g * 0.25f;
+            pc.dst_up.v[out_base + first_row + row] = u * 0.25f;
+
+            float gv = g * 0.25f;
+            float uv = u * 0.25f;
+            if (pc.clamp > 1.0e-6f) {
+                gv = min(gv, pc.clamp);
+                uv = clamp(uv, -pc.clamp, pc.clamp);
+            }
+            const float silu = gv / (1.0f + exp(-gv));
+            pc.dst_mid.v[out_base + first_row + row] =
+                silu * uv * route_w;
+        }
+    }
+}

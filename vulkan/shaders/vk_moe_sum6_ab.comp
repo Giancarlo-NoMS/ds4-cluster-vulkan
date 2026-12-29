@@ -1,0 +1,264 @@
+// vk_moe_sum6.comp — routed-expert Q2_K down projection summed over the
+// expert slots, mirror of Metal kernel_mul_mv_id_q2_K_sum6_f32 (the _id_
+// variant: expert addresses resolved IN-KERNEL from the GPU-side
+// `selected` ids — no host readback, no address table, no submit+wait).
+// The mid rows already carry the route weights (baked by the pair_swiglu
+// tail), so this kernel only computes out[row] = sum_slot W_down_slot *
+// mid[slot].
+//
+// Grid (row_groups, n_tokens, 1), 64 threads = 2 wave32 groups; a wave
+// covers N_R0=4 output rows. Lanes map to 32-elem chunks like Metal:
+// ix = tiisg/8, iq = (tiisg%8)/4, ir = tiisg%4, is = ir/2. Q2_K blocks
+// ({u8 scales[16]; u8 qs[64]; u16 d, dmin}, 84 B) read through u8/u16
+// buffer_reference views over the per-expert row addresses.
+//
+// Phase-5 A/B: LOAD_MODE specialization constant (constant_id = 0):
+//   bit 0: uvec4 row-window loads for qs/scales + aligned u32 for
+//          d/dmin (the row base is 16 B aligned when ne00 % 1024 == 0
+//          and nb01/nb02 are 16 B multiples — host-guarded).
+//   bit 1: vec4 mid (yl) loads (32 floats as 8 x vec4).
+//   LOAD_MODE 0 = the original scalar kernel, bit-identical. The dequant
+// math is shared: both paths normalize to (qs u16s, scale u8s, d, dmin)
+// per (block, row) — the block data is PER ROW (row stride nb01), so the
+// loads stay inside the row loop; only the window INDEX shifts per row
+// (nb01 % 16 == 0), the byte offsets within the window do not.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_NV_explicit_typecast : require
+#extension GL_GOOGLE_include_directive : require
+
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefI32 { int v[]; };
+layout(buffer_reference, std430) readonly buffer RefU8 { uint8_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32V4 { uvec4 v[]; };
+layout(buffer_reference, std430) readonly buffer RefF32V4 { vec4 v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    uint64_t down_base; // device address VALUE of expert 0's down rows
+    RefF32 mid;         // f32 [n_tokens][n_expert][expert_mid_dim]
+    uint64_t mid_raw;   // raw address of mid (vec4 window path)
+    RefF32W dst;        // f32 [n_tokens][out_dim]
+    RefI32 selected;    // i32 [n_tokens][n_expert] expert ids
+    uint ne00;          // expert_mid_dim (2048)
+    uint ne0;           // out_dim (4096)
+    uint nb01;          // down row bytes (84 * ne00/256)
+    uint nb02;          // down expert bytes (expert stride)
+    uint ne02;          // n_total_expert (id bounds)
+    uint mid_row_bytes; // expert_mid_dim * 4
+    uint mid_token_bytes; // n_expert * expert_mid_dim * 4
+    uint n_tokens;
+    uint n_expert;
+    int tp_base;    /* TP-EP: first owned expert id (0 when world<2) */
+    int tp_count;   /* TP-EP: owned expert count (0 = no split) */
+    uint64_t addend; /* shared-expert contribution added to the output
+                      * (Metal tp_addend; 0 = none) */
+} pc;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+/* Phase-5 A/B: both uvec4-weight and vec4-mid loads, hardcoded
+ * (no specialization constant: RADV miscompiled the spec-constant
+ * variant of this kernel for some inputs -- see audit notes). */
+const uint LOAD_MODE = 3u;
+
+/* Extract the u32 at byte offset o (o <= 17, o+4 <= 21) from the two
+ * aligned 16 B windows w (bytes [0,16)) and wn (bytes [16,32)). */
+uint u32_at(uvec4 w, uvec4 wn, uint o) {
+    const uint c = o >> 2u;
+    const uint s = (o & 3u) << 3u;
+    uint lo, hi;
+    if (c < 3u) { lo = w[c]; hi = w[c + 1u]; }
+    else if (c == 3u) { lo = w[3u]; hi = wn[0u]; }
+    else { lo = wn[0u]; hi = wn[1u]; }
+    return s == 0u ? lo : ((lo >> s) | (hi << (32u - s)));
+}
+
+void main() {
+    const uint r0 = gl_WorkGroupID.x;
+    const uint token = gl_WorkGroupID.y;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sg = gl_SubgroupID;
+
+    const uint NSG = 2u;
+    const uint NR0 = 4u;
+    const uint first_row = (r0 * NSG + sg) * NR0;
+    const uint nb = pc.ne00 / 256u;         /* Q2_K blocks per row */
+    const uint mid_stride = pc.mid_row_bytes / 4u;
+    const uint mid_base = token * (pc.mid_token_bytes / 4u);
+
+    const uint ix = lane / 8u;
+    const uint it = lane % 8u;
+    const uint iq = it / 4u;
+    const uint ir = it % 4u;
+    const uint is = (8u * ir) / 16u;
+
+    float sumf[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+    for (uint slot = 0u; slot < pc.n_expert; slot++) {
+        const int exp_id = pc.selected.v[token * pc.n_expert + slot];
+        if (exp_id < 0 || uint(exp_id) >= pc.ne02) continue;
+        uint expo = uint(exp_id);
+        if (pc.tp_count > 0) {
+            /* TP-EP ownership: only the resident contiguous range is
+             * mapped at down_base; non-owned experts are the peer's. */
+            if (expo < uint(pc.tp_base) || expo >= uint(pc.tp_base + pc.tp_count)) continue;
+            expo -= uint(pc.tp_base);
+        }
+        const uint64_t dbase = pc.down_base + uint64_t(expo) * pc.nb02 +
+                               (uint64_t)first_row * pc.nb01;
+        const uint ybase = mid_base + slot * mid_stride;
+
+        for (uint ib = ix; ib < nb; ib += 4u) {
+            float yl[32];
+            float sumy[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            const uint y4 = ybase + ib * 256u + 128u * iq + 8u * ir;
+            if ((LOAD_MODE & 2u) != 0u) {
+                /* vec4 mid: 8 aligned vec4 loads instead of 32 scalars.
+                 * The lane's 4 chunks are STRIDED (mid[y4+32k .. +8) for
+                 * k=0..3 -- the scalar path's yl[i+8k] = mid[y4+i+32k]);
+                 * each chunk = 2 consecutive vec4s at y4v + 8k. */
+                const uint y4v = y4 >> 2u;
+                for (uint k = 0u; k < 4u; k++) {
+                    const vec4 yv0 = RefF32V4(pc.mid_raw).v[y4v + 8u * k];
+                    const vec4 yv1 = RefF32V4(pc.mid_raw).v[y4v + 8u * k + 1u];
+                    yl[8u * k + 0u] = yv0.x;
+                    yl[8u * k + 1u] = yv0.y;
+                    yl[8u * k + 2u] = yv0.z;
+                    yl[8u * k + 3u] = yv0.w;
+                    yl[8u * k + 4u] = yv1.x;
+                    yl[8u * k + 5u] = yv1.y;
+                    yl[8u * k + 6u] = yv1.z;
+                    yl[8u * k + 7u] = yv1.w;
+                    /* same accumulation order as the scalar path */
+                    sumy[k] += yv0.x; sumy[k] += yv0.y;
+                    sumy[k] += yv0.z; sumy[k] += yv0.w;
+                    sumy[k] += yv1.x; sumy[k] += yv1.y;
+                    sumy[k] += yv1.z; sumy[k] += yv1.w;
+                }
+            } else {
+                for (uint i = 0u; i < 8u; ++i) {
+                    yl[i + 0u] = pc.mid.v[y4 + i + 0u];  sumy[0] += yl[i + 0u];
+                    yl[i + 8u] = pc.mid.v[y4 + i + 32u]; sumy[1] += yl[i + 8u];
+                    yl[i + 16u] = pc.mid.v[y4 + i + 64u]; sumy[2] += yl[i + 16u];
+                    yl[i + 24u] = pc.mid.v[y4 + i + 96u]; sumy[3] += yl[i + 24u];
+                }
+            }
+
+            const uint64_t blk = dbase + (uint64_t)ib * 84u;
+            const uint qs_off = 16u + 32u * iq + 8u * ir + 84u * ib;
+            const uint qm = qs_off & 15u;
+            const uint qw0 = qs_off >> 4u;
+            const uint sc_off = 8u * iq + is + 84u * ib;
+            const uint sm = sc_off & 15u;
+            const uint sw0 = sc_off >> 4u;
+
+            for (uint row = 0u; row < NR0; row++) {
+                if (first_row + row < pc.ne0) {
+                    const uint64_t rblk = blk + (uint64_t)row * pc.nb01;
+
+                    uint qs0, qs1, qs2, qs3, sc0, sc2, sc4, sc6;
+                    uint sc0h, sc2h, sc4h, sc6h;
+                    uint d_bits, dmin_bits;
+                    {
+                        /* uvec4 row-window path (nibble masks preserved:
+                         * lo nibble = dall weight, hi nibble (in place,
+                         * & 0xf0) = dmin weight -- Metal/CPU semantics). */
+                        
+                        const uint64_t qwin = dbase +
+                            (uint64_t)row * pc.nb01 + (uint64_t)(qw0 << 4u);
+                        RefU32V4 qw = RefU32V4(qwin);
+                        const uvec4 q4 = qw.v[0];
+                        if (qm > 8u) {
+                            RefU32V4 qwn = RefU32V4(qwin + 16u);
+                            const uvec4 qn = qwn.v[0];
+                            const uint u0 = u32_at(q4, qn, qm);
+                            const uint u1 = u32_at(q4, qn, qm + 4u);
+                            qs0 = u0 & 0xffffu; qs1 = u0 >> 16u;
+                            qs2 = u1 & 0xffffu; qs3 = u1 >> 16u;
+                        } else {
+                            const uvec4 z = uvec4(0u);
+                            const uint u0 = u32_at(q4, z, qm);
+                            const uint u1 = u32_at(q4, z, qm + 4u);
+                            qs0 = u0 & 0xffffu; qs1 = u0 >> 16u;
+                            qs2 = u1 & 0xffffu; qs3 = u1 >> 16u;
+                        }
+                        const uint64_t swin = dbase +
+                            (uint64_t)row * pc.nb01 + (uint64_t)(sw0 << 4u);
+                        RefU32V4 sw_ = RefU32V4(swin);
+                        const uvec4 s4 = sw_.v[0];
+                        if (sm > 8u) {
+                            RefU32V4 swn = RefU32V4(swin + 16u);
+                            const uvec4 sn = swn.v[0];
+                            const uint u0 = u32_at(s4, sn, sm);
+                            const uint u1 = u32_at(s4, sn, sm + 4u);
+                            sc0 = u0 & 0x0fu; sc2 = (u0 >> 16u) & 0x0fu;
+                            sc4 = u1 & 0x0fu; sc6 = (u1 >> 16u) & 0x0fu;
+                            sc0h = u0 & 0xf0u; sc2h = (u0 >> 16u) & 0xf0u;
+                            sc4h = u1 & 0xf0u; sc6h = (u1 >> 16u) & 0xf0u;
+                        } else {
+                            const uvec4 z = uvec4(0u);
+                            const uint u0 = u32_at(s4, z, sm);
+                            const uint u1 = u32_at(s4, z, sm + 4u);
+                            sc0 = u0 & 0x0fu; sc2 = (u0 >> 16u) & 0x0fu;
+                            sc4 = u1 & 0x0fu; sc6 = (u1 >> 16u) & 0x0fu;
+                            sc0h = u0 & 0xf0u; sc2h = (u0 >> 16u) & 0xf0u;
+                            sc4h = u1 & 0xf0u; sc6h = (u1 >> 16u) & 0xf0u;
+                        }
+                        const uint dh = RefU32(rblk + 80u).v[0];
+                        d_bits = dh & 0xffffu;
+                        dmin_bits = dh >> 16u;
+                    }
+
+                    float acc1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                    float acc2[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                    for (uint i = 0u; i < 8u; i += 2u) {
+                        const uint q = i == 0u ? qs0 : (i == 2u ? qs1 :
+                                       (i == 4u ? qs2 : qs3));
+                        acc1[0] += yl[i + 0u] * float(q & 0x0003u);
+                        acc2[0] += yl[i + 1u] * float(q & 0x0300u);
+                        acc1[1] += yl[i + 8u] * float(q & 0x000cu);
+                        acc2[1] += yl[i + 9u] * float(q & 0x0c00u);
+                        acc1[2] += yl[i + 16u] * float(q & 0x0030u);
+                        acc2[2] += yl[i + 17u] * float(q & 0x3000u);
+                        acc1[3] += yl[i + 24u] * float(q & 0x00c0u);
+                        acc2[3] += yl[i + 25u] * float(q & 0xc000u);
+                    }
+                    const float dall = float(unpackFloat2x16(d_bits).x);
+                    const float dmin = float(unpackFloat2x16(dmin_bits).x) *
+                                       (1.0f / 16.0f);
+                    sumf[row] += dall *
+                        ((acc1[0] + (1.0f / 256.0f) * acc2[0]) * float(sc0) * (1.0f / 1.0f) +
+                         (acc1[1] + (1.0f / 256.0f) * acc2[1]) * float(sc2) * (1.0f / 4.0f) +
+                         (acc1[2] + (1.0f / 256.0f) * acc2[2]) * float(sc4) * (1.0f / 16.0f) +
+                         (acc1[3] + (1.0f / 256.0f) * acc2[3]) * float(sc6) * (1.0f / 64.0f)) -
+                        dmin * (sumy[0] * float(sc0h) +
+                                sumy[1] * float(sc2h) +
+                                sumy[2] * float(sc4h) +
+                                sumy[3] * float(sc6h));
+                }
+            }
+        }
+    }
+
+    const uint dst_base = token * pc.ne0;
+    for (uint row = 0u; row < NR0 && first_row + row < pc.ne0; ++row) {
+        const float sum_all = subgroupAdd(sumf[row]);
+        if (lane == 0u) {
+            float addv = 0.0f;
+            if (pc.addend != 0ul)
+                addv = RefF32(pc.addend).v[dst_base + first_row + row];
+            pc.dst.v[dst_base + first_row + row] = sum_all + addv;
+        }
+    }
+}

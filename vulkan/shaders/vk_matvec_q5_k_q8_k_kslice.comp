@@ -1,0 +1,110 @@
+// vk_matvec_q5_k_q8_k_kslice.comp — Q5_K weights x Q8_K activations over a
+// k-window of each weight row (TP-EP dense split; AUDIT-2026-09-13 A1).
+//
+// Arithmetic/layout mirror of vk_matvec_q5_k_q8_k.comp (same lane mapping,
+// same scale/min decode, same 8-values-per-lane sub-block order, same
+// subgroupAdd) with the k loop bounded to the owned complete 256-value
+// super-blocks.  The activation is the full Q8_K row of the input (identical
+// quantization on both ranks); block k of the window is read from the same
+// row index.  Partial sums from both ranks SUM to the full projection (only
+// fp re-association differs).  The audit requires this operator (Q5_K x Q8_K)
+// instead of the F32 variant for the TP split.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+struct block_q5_k {
+    uint16_t d;
+    uint16_t dmin;
+    uint8_t scales[12];
+    uint8_t qh[32];
+    uint8_t qs[128];
+};
+
+struct block_q8_k {
+    float d;
+    int8_t qs[256];
+    int16_t bsums[16];
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ5K {
+    block_q5_k blocks[];
+};
+layout(buffer_reference, std430) readonly buffer RefQ8K {
+    block_q8_k blocks[];
+};
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefQ5K w;              // weight base (row 0; k_off via k_off_blocks)
+    RefQ8K x;              // full Q8_K activation rows
+    RefF32Out dst;         // out base
+    uint ne00;             // k_cnt (loop bound, multiple of 256)
+    uint ne01;             // out_dim (rows)
+    uint n_tok;            // tokens in x / out
+    uint nb_full;          // 256-blocks per FULL row (full_in_dim/256)
+    uint k_off_blocks;     // k_off / 256
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+float f16_bits(uint16_t bits) {
+    return unpackFloat2x16(uint(bits)).x;
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.x;
+    const uint tok = gl_WorkGroupID.y;
+    if (row >= pc.ne01 || tok >= pc.n_tok) return;
+
+    const uint blocks = pc.ne00 / 256u;
+    const uint lane_group = lane / 4u;
+    const uint lane_part = lane % 4u;
+    const uint row_block = row * pc.nb_full + pc.k_off_blocks;
+    const uint x_block = tok * pc.nb_full + pc.k_off_blocks;
+
+    float sumf = 0.0f;
+    for (uint block = 0u; block < blocks; block++) {
+        const block_q5_k b = pc.w.blocks[row_block + block];
+        const block_q8_k xb = pc.x.blocks[x_block + block];
+        const uint group = lane_group;
+        uint sc;
+        uint mn;
+        if (group < 4u) {
+            sc = uint(b.scales[group] & 63u);
+            mn = uint(b.scales[group + 4u] & 63u);
+        } else {
+            sc = uint(b.scales[group + 4u] & 15u) |
+                 (uint(b.scales[group - 4u] >> 6u) << 4u);
+            mn = uint(b.scales[group + 4u] >> 4u) |
+                 (uint(b.scales[group] >> 6u) << 4u);
+        }
+        const float d = f16_bits(b.d) * float(sc);
+        const float minv = f16_bits(b.dmin) * float(mn);
+        const uint ql_base = (group >> 1u) * 32u + lane_part * 8u;
+        const uint q_shift = (group & 1u) * 4u;
+        const uint x_base = group * 32u + lane_part * 8u;
+        const uint hmask = 1u << group;
+
+        [[unroll]] for (uint j = 0u; j < 8u; j += 4u) {
+            [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                const uint q4 = (uint(b.qs[ql_base + j + k]) >> q_shift) & 15u;
+                const uint q5 = q4 + ((uint(b.qh[lane_part * 8u + j + k]) & hmask) != 0u ? 16u : 0u);
+                const float xv = xb.d * float(xb.qs[x_base + j + k]);
+                sumf += (d * float(q5) - minv) * xv;
+            }
+        }
+    }
+
+    const float total = subgroupAdd(sumf);
+    if (lane == 0u) pc.dst.data[tok * pc.ne01 + row] = total;
+}

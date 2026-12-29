@@ -1,0 +1,134 @@
+// vk_matvec_q8_0_kslice_tiled.comp — P3 (AUDIT-2026-08-18 I2): tiled Q8_0
+// matvec over a k-window of the contraction. Mirror of
+// vk_matvec_q8_0_tiled.comp (the OT-5.3 fast GEMM: one wave per (2 rows,
+// 32-token tile), weight blocks held in registers and reused for the
+// tile) with the window bound: each output row reads only
+// [k_off, k_off + k_cnt) of its weight row (weights /2 per rank on the
+// pair), so this is the FAST contraction-split primitive the shared
+// expert ksplit needs (the scalar vk_matvec_q8_0_kslice was 3x ~17 ms
+// per layer).
+//
+// BIT-EXACT vs the tiled full matvec on the same window: the row/token
+// decomposition and the per-block accumulation order are identical; the
+// two ranks' partials SUM to the full projection within fp re-assoc.
+// Same 64 accumulators (2 rows x 32 tokens), same VGPR pressure.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_NV_explicit_typecast : require
+
+struct block_q8_0 {
+    uint16_t d;      // f16 scale bits (2 bytes)
+    int8_t   qs[32]; // 32 int8 weights
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ8Blocks {
+    block_q8_0 blocks[];
+};
+
+layout(buffer_reference, std430) readonly buffer RefF32v4 {
+    vec4 data[];
+};
+
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+/* 56 B. w/x base follow the scalar kslice convention: the host applies
+ * the k-window start to the x base (x_elem_off), and w rows carry the
+ * full-row block stride (nb_full) with the window at k_off_blocks. */
+layout(push_constant, std430) uniform PC {
+    RefQ8Blocks w;        // weight base (row 0, k_off NOT applied here)
+    uint64_t w_raw;       // raw address (unused; layout compat)
+    RefF32v4    x;        // x base (host applied k_off)
+    RefF32Out   dst;      // out base
+    uint ne00;            // k_cnt (window block count * 32, loop bound)
+    uint ne01;            // out_dim
+    uint n_tok;           // batch (>= 32)
+    uint nb_full;         // blocks per FULL weight row (full_in_dim/32)
+    uint k_off_blocks;    // k_off / 32 (window start block)
+    uint x_stride;        // elements between token rows (full_in_dim)
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint ix = lane / 4u;   // 0..7 block groups (baseline mapping)
+    const uint il = lane % 4u;   // 0..3 lanes within a group
+    const uint row0 = gl_WorkGroupID.x * 2u;
+    const uint row1 = row0 + 1u;
+    const uint tile = gl_WorkGroupID.y;
+    const uint t0 = tile * 32u;
+
+    if (row0 >= pc.ne01) return;
+    const bool has_row1 = row1 < pc.ne01;
+
+    const uint nb = pc.ne00 / 32u;      /* window blocks */
+    const uint n_tok = min(pc.n_tok - t0, 32u);
+
+    float acc[64];                      /* 2 rows x 32 tokens */
+    for (uint t = 0u; t < 64u; t++) acc[t] = 0.0f;
+
+    for (uint ib = ix; ib < nb; ib += 8u) {
+        /* both rows' block, window-started within the full row stride */
+        const uint b0 = row0 * pc.nb_full + pc.k_off_blocks + ib;
+        const uint b1 = row1 * pc.nb_full + pc.k_off_blocks + ib;
+        const int r0q0 = int(pc.w.blocks[b0].qs[il * 8u + 0u]);
+        const int r0q1 = int(pc.w.blocks[b0].qs[il * 8u + 1u]);
+        const int r0q2 = int(pc.w.blocks[b0].qs[il * 8u + 2u]);
+        const int r0q3 = int(pc.w.blocks[b0].qs[il * 8u + 3u]);
+        const int r0q4 = int(pc.w.blocks[b0].qs[il * 8u + 4u]);
+        const int r0q5 = int(pc.w.blocks[b0].qs[il * 8u + 5u]);
+        const int r0q6 = int(pc.w.blocks[b0].qs[il * 8u + 6u]);
+        const int r0q7 = int(pc.w.blocks[b0].qs[il * 8u + 7u]);
+        const float d0 = float(unpackFloat2x16(uint(pc.w.blocks[b0].d)).x);
+        int r1q0 = 0, r1q1 = 0, r1q2 = 0, r1q3 = 0;
+        int r1q4 = 0, r1q5 = 0, r1q6 = 0, r1q7 = 0;
+        float d1 = 0.0f;
+        if (has_row1) {
+            r1q0 = int(pc.w.blocks[b1].qs[il * 8u + 0u]);
+            r1q1 = int(pc.w.blocks[b1].qs[il * 8u + 1u]);
+            r1q2 = int(pc.w.blocks[b1].qs[il * 8u + 2u]);
+            r1q3 = int(pc.w.blocks[b1].qs[il * 8u + 3u]);
+            r1q4 = int(pc.w.blocks[b1].qs[il * 8u + 4u]);
+            r1q5 = int(pc.w.blocks[b1].qs[il * 8u + 5u]);
+            r1q6 = int(pc.w.blocks[b1].qs[il * 8u + 6u]);
+            r1q7 = int(pc.w.blocks[b1].qs[il * 8u + 7u]);
+            d1 = float(unpackFloat2x16(uint(pc.w.blocks[b1].d)).x);
+        }
+        const uint e0b = ib * 32u + il * 8u;   /* window-local element */
+
+        for (uint t = 0u; t < n_tok; t++) {
+            const uint e0 = (t0 + t) * pc.x_stride + e0b;
+            const vec4 yl0 = pc.x.data[e0 / 4u];        /* 128-bit loads */
+            const vec4 yl1 = pc.x.data[e0 / 4u + 1u];
+            const float sumq0 = float(r0q0) * yl0.x + float(r0q1) * yl0.y +
+                                float(r0q2) * yl0.z + float(r0q3) * yl0.w +
+                                float(r0q4) * yl1.x + float(r0q5) * yl1.y +
+                                float(r0q6) * yl1.z + float(r0q7) * yl1.w;
+            acc[t] += d0 * sumq0;
+            if (has_row1) {
+                const float sumq1 = float(r1q0) * yl0.x + float(r1q1) * yl0.y +
+                                    float(r1q2) * yl0.z + float(r1q3) * yl0.w +
+                                    float(r1q4) * yl1.x + float(r1q5) * yl1.y +
+                                    float(r1q6) * yl1.z + float(r1q7) * yl1.w;
+                acc[32u + t] += d1 * sumq1;
+            }
+        }
+    }
+
+    for (uint t = 0u; t < n_tok; t++) {
+        const float s0 = subgroupAdd(acc[t]);
+        if (lane == 0u) pc.dst.data[(t0 + t) * pc.ne01 + row0] = s0;
+        if (has_row1) {
+            const float s1 = subgroupAdd(acc[32u + t]);
+            if (lane == 0u) pc.dst.data[(t0 + t) * pc.ne01 + row1] = s1;
+        }
+    }
+}

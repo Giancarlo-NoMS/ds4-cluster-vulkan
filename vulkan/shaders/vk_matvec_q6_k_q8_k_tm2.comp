@@ -1,0 +1,153 @@
+// vk_matvec_q6_k_q8_k_tm2.comp — dedicated two-token Q6_K x Q8_K kernel for
+// the exact verify-band GDN ssm_out projection.
+//
+// Verbatim copy of the production direct-activation bsum kernel
+// (vk_matvec_q6_k_q8_k_dp4_rows4_q6w_direct2.comp): four output rows per
+// workgroup, one 8-lane cluster per row, native 210-byte Q6 blocks, direct
+// Q8_K reads, bsum-folded q6 adjustment and the same per-block clustered
+// reduction.  The only new property is the token loop: the eight ql/qh words
+// and the Q6 scale word are loaded once per lane per block and reused by
+// both token columns, halving the Q6_K weight traffic of two independent
+// GEMVs while keeping each column's arithmetic independent.
+//
+// Selected only by the explicit GDN ssm_out entry
+// (ds4_gpu_matmul_q6_k_q8_k_tm2_tensor) at n_tok == 2; M=1 decode and
+// n_tok >= 16 keep their existing kernels.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Layout-compatible view of the canonical 292-byte Q8_K block:
+// float d (4 B), 256 activation bytes (256 B), and bsums (32 B).
+struct block_q8_k_packed {
+    float d;
+    uint qs[64];
+    int16_t bsums[16];
+};
+
+// Q6_K is 210 bytes, which is not a multiple of 4.  Keep the native stride
+// explicitly and create typed views at byte addresses; this also handles the
+// 2-byte offset of every other Q6 block without inventing a padded layout.
+layout(buffer_reference, std430) readonly buffer RefU8 { uint8_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) readonly buffer RefQ8KPacked {
+    block_q8_k_packed blocks[];
+};
+layout(buffer_reference, std430) buffer RefF32Out { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefU32 w;
+    RefQ8KPacked x;
+    RefF32Out dst;
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+float f16_bits(uint16_t bits) { return unpackFloat2x16(uint(bits)).x; }
+
+// Keep every physical dword transaction aligned; only the two aligned source
+// words are combined when the native block offset is 2.
+uint q6_load_word(uint64_t addr) {
+    const uint64_t aligned = addr & ~uint64_t(3u);
+    const uint shift = uint((addr & 3ul) * 8ul);
+    const uint lo = RefU32(aligned).v[0];
+    if (shift == 0u)
+        return lo;
+    const uint hi = RefU32(aligned + 4ul).v[0];
+    return (lo >> shift) | (hi << (32u - shift));
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint cluster = lane >> 3u;
+    const uint group = lane & 7u;
+    const uint row = gl_WorkGroupID.x * 4u + cluster;
+    const uint tok0 = gl_WorkGroupID.y * 2u;
+    const bool row_valid = row < pc.out_dim;
+    const bool tok0_valid = tok0 < pc.n_tok;
+    const bool tok1_valid = (tok0 + 1u) < pc.n_tok;
+    const uint blocks_per_row = pc.in_dim / 256u;
+    const uint row_base = row * blocks_per_row;
+    float sumf[2];
+    sumf[0] = 0.0f;
+    sumf[1] = 0.0f;
+
+    const uint h = group >> 2u;
+    const uint qtr = group & 3u;
+    const uint ql_word_base = (h << 4u) + ((qtr & 1u) << 3u);
+    const uint qh_word_base = h << 3u;
+    const uint scale_base = group * 2u;
+
+    for (uint block = 0u; block < blocks_per_row; block++) {
+        if (row_valid) {
+            const uint wb = row_base + block;
+            const uint64_t waddr = uint64_t(pc.w) + uint64_t(wb) * 210ul;
+            const float wscale = f16_bits(RefU16(waddr + 208ul).v[0]);
+            const int sc0 =
+                int(int8_t(RefU8(waddr + 192ul +
+                                 uint64_t(scale_base)).v[0]));
+            const int sc1 =
+                int(int8_t(RefU8(waddr + 192ul +
+                                 uint64_t(scale_base + 1u)).v[0]));
+
+            /* One weight word load per lane per block, reused by both
+             * token columns. */
+            uint ql_words[8];
+            uint qh_words[8];
+            [[unroll]] for (uint jj = 0u; jj < 8u; jj++) {
+                ql_words[jj] = q6_load_word(
+                    waddr + uint64_t((ql_word_base + jj) * 4u));
+                qh_words[jj] = q6_load_word(
+                    waddr + uint64_t(128u + (qh_word_base + jj) * 4u));
+            }
+
+            [[unroll]] for (uint t = 0u; t < 2u; t++) {
+                if (t == 0u ? !tok0_valid : !tok1_valid) continue;
+                const uint xb = (tok0 + t) * blocks_per_row + block;
+                const float xd = pc.x.blocks[xb].d;
+                const int bsum0 = int(pc.x.blocks[xb].bsums[scale_base]);
+                const int bsum1 = int(pc.x.blocks[xb].bsums[scale_base + 1u]);
+                int acc0 = 0;
+                int acc1 = 0;
+                [[unroll]] for (uint j = 0u; j < 32u; j += 4u) {
+                    const uint ql_word = ql_words[j >> 2u];
+                    const uint qh_word = qh_words[j >> 2u];
+                    const uint qlow = qtr < 2u
+                        ? ql_word & 0x0f0f0f0fu
+                        : (ql_word >> 4u) & 0x0f0f0f0fu;
+                    const uint qhigh =
+                        ((qh_word >> (qtr * 2u)) & 0x03030303u) << 4u;
+                    const uint qraw = qlow | qhigh;
+                    const uint xbits =
+                        pc.x.blocks[xb].qs[(group * 32u + j) >> 2u];
+                    if (j < 16u)
+                        acc0 += dotPacked4x8EXT(int(qraw), int(xbits));
+                    else
+                        acc1 += dotPacked4x8EXT(int(qraw), int(xbits));
+                }
+                const int total = sc0 * (acc0 - 32 * bsum0) +
+                                  sc1 * (acc1 - 32 * bsum1);
+                const int cluster_total =
+                    subgroupClusteredAdd(total, 8u);
+                if (group == 0u) sumf[t] += wscale * xd * float(cluster_total);
+            }
+        }
+    }
+    [[unroll]] for (uint t = 0u; t < 2u; t++) {
+        if (row_valid && group == 0u && (tok0 + t) < pc.n_tok)
+            pc.dst.data[(tok0 + t) * pc.out_dim + row] = sumf[t];
+    }
+}

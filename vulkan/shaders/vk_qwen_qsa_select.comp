@@ -1,0 +1,107 @@
+// vk_qwen_qsa_select.comp — Qwen4Exp raw-cell QSA score builder.
+//
+// One workgroup computes one QSA compression block.  The legacy entry point
+// passes keys that are already normalized/rotated.  The Qwen4Exp executor
+// entry point passes the raw F32 index cache and sets normalize_keys; in that
+// mode this shader follows upstream exactly: mean-pool raw cells, RMSNorm the
+// pooled block, apply text MRoPE at the block's first cell, then score.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32  q;       // f32 [n_head][128]
+    RefF32  keys;    // f32 [n_kv][128], raw or normalized/rotated keys
+    RefF32W scores;  // f32 [n_kv]
+    uint n_kv;
+    uint n_head;     // current Qwen profile: 4
+    uint key_dim;    // current Qwen profile: 128
+    uint ratio;      // current Qwen profile: 4
+    RefF32  norm;    // indexer_k_norm, used only in model mode
+    uint normalize_keys;
+    uint position_base;
+    uint rotary_dim;
+    float freq_base;
+} pc;
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+shared float pooled[128];
+shared float head_score[4];
+shared float norm_sum[4];
+shared float norm_inv;
+
+void main() {
+    const uint block = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sg = gl_SubgroupID;
+    const uint block_first = block * pc.ratio;
+    if (block_first >= pc.n_kv || pc.key_dim != 128u || pc.n_head != 4u ||
+        pc.ratio == 0u) return;
+
+    const uint block_count = min(pc.ratio, pc.n_kv - block_first);
+    float sum = 0.0f;
+    for (uint j = 0u; j < 4u; j++) {
+        if (j < block_count)
+            sum += pc.keys.v[(block_first + j) * pc.key_dim + tid];
+    }
+    pooled[tid] = sum / float(block_count);
+    barrier();
+
+    if (pc.normalize_keys != 0u) {
+        float ss = pooled[tid] * pooled[tid];
+        ss = subgroupAdd(ss);
+        if (lane == 0u) norm_sum[sg] = ss;
+        barrier();
+        if (tid == 0u) {
+            float total = 0.0f;
+            for (uint i = 0u; i < 4u; i++) total += norm_sum[i];
+            norm_inv = inversesqrt(total / float(pc.key_dim) + 1.0e-6f);
+        }
+        barrier();
+        pooled[tid] *= norm_inv * pc.norm.v[tid];
+        barrier();
+
+        /* Qwen4Exp is MRoPE/NEOX.  Text uses one position for all sections,
+         * and the 64 rotary channels pair i with i+32. */
+        if (pc.rotary_dim == 64u && tid < 32u) {
+            const uint first = pc.position_base + block_first;
+            const float theta = float(first) *
+                pow(pc.freq_base, -2.0f * float(tid) /
+                    float(pc.rotary_dim));
+            const float c = cos(theta);
+            const float s = sin(theta);
+            const float a = pooled[tid];
+            const float b = pooled[tid + 32u];
+            pooled[tid] = a * c - b * s;
+            pooled[tid + 32u] = a * s + b * c;
+        }
+        barrier();
+    }
+
+    if (sg < pc.n_head) {
+        const uint qbase = sg * pc.key_dim;
+        const uint d0 = lane * 4u;
+        float dot = 0.0f;
+        for (uint d = 0u; d < 4u; d++)
+            dot += pc.q.v[qbase + d0 + d] * pooled[d0 + d];
+        dot = subgroupAdd(dot);
+        if (lane == 0u) head_score[sg] = max(dot, 0.0f);
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float score = 0.0f;
+        for (uint head = 0u; head < pc.n_head; head++)
+            score += head_score[head];
+        for (uint j = 0u; j < 4u; j++) {
+            if (j < block_count)
+                pc.scores.v[block_first + j] = score;
+        }
+    }
+}

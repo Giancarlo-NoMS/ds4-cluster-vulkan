@@ -1,0 +1,87 @@
+// vk_indexer_score_rows.comp — decode indexer score builder, R rows/WG.
+//
+// Campanha 5 (2026-09-28): o score_one de produção usa 1 workgroup de 128
+// threads por linha comprimida e relê o q inteiro (64 heads x 128 dims =
+// 32 KB) em cada uma: a M26 mede 915 us para n_comp=16384 (ctx 64K) com
+// ~560 GB/s efetivos — banda de L2, não compute.  Este kernel processa R
+// linhas por workgroup (1 wave de 32 lanes), carrega o q uma vez por head e
+// reusa o mesmo float4 em R dots; as linhas ficam em LDS (R*512 B).
+//
+// Contrato numérico: mesma expressão por head (dot float4 + subgroupAdd +
+// max(0,s)*(w[h]*scale)) e mesma ordem de acumulação (head 0..n_head-1
+// sequencial, como o thread 0 do kernel de produção soma psum[0..3] em
+// ordem) -> resultado bit-exato vs vk_indexer_score_one.
+//
+// Grid: (ceil(n_comp / R), 1); R é constante de especialização.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 q;       // f32 [n_tokens][n_head][head_dim]
+    RefF32 w;       // f32 [n_tokens][n_head]
+    RefF32 comp;    // f32 [n_comp][head_dim]
+    RefF32W scores; // f32 [n_comp]
+    uint n_comp;
+    uint n_tokens;
+    uint n_head;
+    uint head_dim;
+    uint pos0;
+    uint ratio;
+    uint q_token_stride;
+    uint q_head_stride;
+    uint w_token_stride;
+    uint comp_row_stride;
+    uint score_token_stride;
+    float scale;
+} pc;
+
+layout(constant_id = 0) const uint R = 16u;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+shared float ktg[R * 128u];
+
+void main() {
+    const uint row0 = gl_WorkGroupID.x * R;
+    const uint lane = gl_LocalInvocationID.x;
+    if (row0 >= pc.n_comp) return;
+    const uint nrows = min(R, pc.n_comp - row0);
+    const uint crow = pc.comp_row_stride >> 2u;
+
+    /* stage R rows (128 floats each); rows fora do range ficam zeradas para
+     * o laço principal não precisar de guard (o store é guardado). */
+    for (uint i = lane; i < R * 128u; i += 32u) {
+        const uint r = i >> 7u;
+        const uint c = i & 127u;
+        ktg[i] = (r < nrows) ? pc.comp.v[(row0 + r) * crow + c] : 0.0f;
+    }
+    barrier();
+
+    float acc[R];
+    for (uint r = 0u; r < R; ++r) acc[r] = 0.0f;
+
+    const uint qh_stride = pc.q_head_stride >> 2u;
+    const uint b = 4u * lane;
+    for (uint head = 0u; head < pc.n_head; ++head) {
+        const uint qbase = head * qh_stride;
+        const vec4 qv = vec4(pc.q.v[qbase + b + 0u], pc.q.v[qbase + b + 1u],
+                             pc.q.v[qbase + b + 2u], pc.q.v[qbase + b + 3u]);
+        const float wh = pc.w.v[head] * pc.scale;
+        for (uint r = 0u; r < R; ++r) {
+            const uint kbase = r * 128u + b;
+            const vec4 kv = vec4(ktg[kbase + 0u], ktg[kbase + 1u],
+                                 ktg[kbase + 2u], ktg[kbase + 3u]);
+            const float s = subgroupAdd(dot(qv, kv));
+            acc[r] += max(s, 0.0f) * wh;
+        }
+    }
+
+    if (lane == 0u) {
+        for (uint r = 0u; r < nrows; ++r)
+            pc.scores.v[row0 + r] = acc[r];
+    }
+}

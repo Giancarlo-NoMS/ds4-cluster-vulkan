@@ -1,0 +1,155 @@
+// vk_qwen_attention_indexed_online_batch_h4.comp — token-major Qwen4Exp
+// indexed online-softmax attention, four query heads per workgroup.
+//
+// GQA-sharing variant of vk_qwen_attention_indexed_online_batch.comp.  The
+// production kernel launches one workgroup per (token, query head) and each
+// workgroup re-reads the same K/V cache; with 24 query heads over 2 KV heads
+// every KV element is fetched 12 times.  This variant processes four query
+// heads of the same KV group per workgroup, so the K/V values are loaded once
+// and reused by four independent online-softmax streams.
+//
+// The per-head arithmetic is byte-for-byte the production one: same qv/accum
+// lanes, same subgroupAdd dot, same online m/l update, same final division.
+// Only the head scheduling changes, so the output is identical to the
+// production kernel.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32  q;             // f32 [n_tokens][n_head][256]
+    RefF32  key_f32;
+    RefU32  key_f16;       // packed F16/BF16 K cache
+    RefF32  value_f32;
+    RefU32  value_f16;     // packed F16/BF16 V cache
+    RefU32  selected;      // u32 [n_tokens][selected_stride]
+    RefU32  counts;        // u32 [n_tokens]
+    RefF32W dst;           // f32 [n_tokens][n_head][256]
+    uint n_tokens;
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint position;
+    uint selected_stride;
+    uint q_token_stride;
+    uint dst_token_stride;
+    uint key_type;         // 0 = F32, 1 = IEEE-F16, 2 = BF16
+    uint value_type;       // 0 = F32, 1 = IEEE-F16, 2 = BF16
+    float scale;
+    // TP dense head window: local query head `head0 + h` is global
+    // (q_head_offset + head0 + h); kv_group is the global query-heads-per-
+    // KV-head count (0 = derive from n_head/n_head_kv for the replicated
+    // path).
+    uint q_head_offset;
+    uint kv_group;
+} pc;
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+/* Query heads per workgroup (specialization constant).  Must divide both
+ * n_head and the GQA group size. */
+layout(constant_id = 0) const uint HG = 4u;
+
+float load_packed(RefU32 p, uint index, uint type) {
+    const uint word = p.v[index >> 1u];
+    if (type == 2u)
+        return uintBitsToFloat((word >> ((index & 1u) * 16u)) << 16u);
+    const vec2 pair = unpackHalf2x16(word);
+    return (index & 1u) == 0u ? pair.x : pair.y;
+}
+
+float load_key(uint index) {
+    return pc.key_type != 0u ? load_packed(pc.key_f16, index, pc.key_type)
+                             : pc.key_f32.v[index];
+}
+
+float load_value(uint index) {
+    return pc.value_type != 0u ? load_packed(pc.value_f16, index, pc.value_type)
+                               : pc.value_f32.v[index];
+}
+
+void main() {
+    const uint token = gl_WorkGroupID.y;
+    const uint head0 = gl_WorkGroupID.x * HG;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint hd = pc.head_dim;
+    const uint values_per_lane = hd / 32u;
+
+    if (token >= pc.n_tokens || head0 + HG > pc.n_head || hd != 256u ||
+        pc.n_head_kv == 0u)
+        return;
+
+    const uint kv_group = pc.kv_group != 0u
+        ? pc.kv_group : pc.n_head / pc.n_head_kv;
+    const uint kv_head = (pc.q_head_offset + head0) / kv_group;
+    /* All heads of the group must live in the same KV head. */
+    if (((pc.q_head_offset + head0) % kv_group) + HG > kv_group) return;
+
+    const uint n_selected = pc.counts.v[token];
+    const uint selected_base = token * pc.selected_stride;
+
+    float qv[HG][8];
+    float accum[HG][8];
+    float m[HG];
+    float l[HG];
+    [[unroll]] for (uint h = 0u; h < HG; h++) {
+        const uint qbase =
+            token * pc.q_token_stride + (head0 + h) * hd + lane * 8u;
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            qv[h][i] = i < values_per_lane ? pc.q.v[qbase + i] : 0.0f;
+            accum[h][i] = 0.0f;
+        }
+        m[h] = -3.402823466e+38f;
+        l[h] = 0.0f;
+    }
+
+    for (uint slot = 0u; slot < n_selected; slot++) {
+        const uint cell = pc.selected.v[selected_base + slot];
+        const uint base = (cell * pc.n_head_kv + kv_head) * hd;
+
+        float kv[8];
+        float vv[8];
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            if (i < values_per_lane) {
+                kv[i] = load_key(base + lane * 8u + i);
+                vv[i] = load_value(base + lane * 8u + i);
+            } else {
+                kv[i] = 0.0f;
+                vv[i] = 0.0f;
+            }
+        }
+
+        [[unroll]] for (uint h = 0u; h < HG; h++) {
+            float dot = 0.0f;
+            [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                if (i < values_per_lane)
+                    dot += qv[h][i] * kv[i];
+            }
+            const float score = subgroupAdd(dot) * pc.scale;
+            const float new_m = max(m[h], score);
+            const float alpha = exp(m[h] - new_m);
+            const float beta = exp(score - new_m);
+            l[h] = alpha * l[h] + beta;
+            [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                if (i < values_per_lane)
+                    accum[h][i] = alpha * accum[h][i] + beta * vv[i];
+            }
+            m[h] = new_m;
+        }
+    }
+
+    [[unroll]] for (uint h = 0u; h < HG; h++) {
+        const uint qbase =
+            token * pc.dst_token_stride + (head0 + h) * hd + lane * 8u;
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            if (i < values_per_lane)
+                pc.dst.v[qbase + i] =
+                    l[h] == 0.0f ? 0.0f : accum[h][i] / l[h];
+        }
+    }
+}

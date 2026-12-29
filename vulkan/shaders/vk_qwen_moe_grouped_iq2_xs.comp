@@ -1,0 +1,219 @@
+// vk_qwen_moe_grouped_iq2_xs.comp — F2 grouped consumer v2 (block-major) for
+// Qwen gate/up.
+//
+// v1 (entry-major: all weights staged up front, ~13.6 KB LDS, serial entry
+// loop) regressed 3.4x in the N=75 prefill A/B (plan §142.23): LDS collapsed
+// occupancy to 4 WGs/CU and the serial chain hid latency poorly.  v2 is
+// block-major: weights of ONE block (4 rows x gate+up = 592 B) are staged per
+// block iteration and the expert's entries are processed inside the block
+// loop with the Q8_K activation read DIRECTLY from global (each lane reads
+// its own 8-byte slice; 256 B contiguous per (entry, block) — no LDS, no
+// per-entry barriers).  LDS ~2 KB keeps occupancy at the selected_rows4
+// level while the weight traffic is still amortized over the expert's m
+// entries (485 MB vs 710 MB per layer for both matrices).
+//
+// Math contract: int-exact cluster-8, bit-identical to
+// vk_matvec_iq2_xs_q8_k_selected_rows4.comp per (entry, matrix): same per-code
+// decode, same scale grouping, same block_sum, epilogue
+// acc += f16(wd)*xd*float(block_sum) in ascending block order and a single
+// *0.125f at the end.  IQ2XS_GRID bytes are only {8,25,43}, so dotPacked
+// equals the full-int products.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_GOOGLE_include_directive : require
+
+struct block_iq2_xs {
+    uint16_t d;
+    uint16_t qs[32];
+    uint8_t scales[8];
+};
+struct block_q8_k {
+    float d;
+    int8_t qs[256];
+    int16_t bsums[16];
+};
+
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefIQ2XS { block_iq2_xs blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefQ8K { block_q8_k blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) buffer RefF32 { float v[]; };
+
+/* 80 B push constants. MUST match qwen_moe_rl_grouped_gate_args_t. */
+layout(push_constant, std430) uniform PC {
+    RefU64 gate_bases;   /* absolute address per expert */
+    RefU64 up_bases;     /* absolute address per expert */
+    RefQ8K x;            /* Q8_K [token][in_dim/256] */
+    RefF32 dst_gate;     /* f32 [token][slot][out_dim] */
+    RefF32 dst_up;       /* f32 [token][slot][out_dim] */
+    RefU32 entries;      /* u32x4 {token, slot, expert, 0} */
+    RefU32 offsets;      /* u32 [n_owned + 1] */
+    uint in_dim;
+    uint out_dim;
+    uint n_slots;
+    uint n_tokens;
+    uint n_total_experts;
+    uint n_owned;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+#include "iq2xs_tables.inc"
+
+#define MAXB 16u /* in_dim <= 4096 (2560 real) */
+#define MAXM 32u /* entry chunk (m > MAXM splits into chunks) */
+
+shared uint16_t sw_g_qs[4][32];
+shared uint16_t sw_u_qs[4][32];
+shared uint8_t sw_g_sc[4][8];
+shared uint8_t sw_u_sc[4][8];
+shared uint16_t sw_g_d[4];
+shared uint16_t sw_u_d[4];
+shared float acc_g[4][MAXM];
+shared float acc_u[4][MAXM];
+shared uint stok[MAXM];
+shared uint sslot[MAXM];
+
+float f16_bits(uint16_t bits) { return unpackFloat2x16(uint(bits)).x; }
+
+uint iq2xs_signs(uint sign_code) {
+    return sign_code ^ ((bitCount(sign_code) & 1u) << 7u);
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint cluster = lane >> 3u;
+    const uint pack = lane & 7u;
+    const uint row = gl_WorkGroupID.x * 4u + cluster;
+    const uint expert = gl_WorkGroupID.y;
+    if (expert >= pc.n_total_experts) return;
+    const uint off = pc.offsets.v[expert];
+    const uint m = pc.offsets.v[expert + 1u] - off;
+    if (m == 0u || row >= pc.out_dim) return;
+    /* Hybrid decode-reuse A/B uses the otherwise-unused n_owned field as a
+     * high-bit marker: process only experts with m < threshold.  Normal
+     * production calls pass a plain expert count and retain the old behavior. */
+    if ((pc.n_owned & 0x80000000u) != 0u &&
+        m >= (pc.n_owned & 0x7fffffffu)) return;
+
+    const uint blocks_per_row = pc.in_dim / 256u;
+    if (blocks_per_row > MAXB) return;
+
+    for (uint base = 0u; base < m; base += MAXM) {
+        const uint mc = m - base < MAXM ? m - base : MAXM;
+        if (lane < mc) {
+            const uint e = off + base + lane;
+            stok[lane] = pc.entries.v[e * 4u + 0u];
+            sslot[lane] = pc.entries.v[e * 4u + 1u];
+            for (uint r = 0u; r < 4u; r++) {
+                acc_g[r][lane] = 0.0f;
+                acc_u[r][lane] = 0.0f;
+            }
+        }
+        barrier();
+
+        for (uint b = 0u; b < blocks_per_row; b++) {
+            /* stage ONE block of weights for the four rows (gate+up) */
+            const uint64_t g_addr = pc.gate_bases.v[expert] +
+                uint64_t(row) * uint64_t(blocks_per_row) * 74u +
+                uint64_t(b) * 74u;
+            const uint64_t u_addr = pc.up_bases.v[expert] +
+                uint64_t(row) * uint64_t(blocks_per_row) * 74u +
+                uint64_t(b) * 74u;
+            RefIQ2XS gb = RefIQ2XS(g_addr);
+            RefIQ2XS ub = RefIQ2XS(u_addr);
+            if (pack == 0u) {
+                sw_g_d[cluster] = gb.blocks[0].d;
+                sw_u_d[cluster] = ub.blocks[0].d;
+            }
+            for (uint i = pack; i < 32u; i += 8u) {
+                sw_g_qs[cluster][i] = gb.blocks[0].qs[i];
+                sw_u_qs[cluster][i] = ub.blocks[0].qs[i];
+            }
+            for (uint i = pack; i < 8u; i += 8u) {
+                sw_g_sc[cluster][i] = gb.blocks[0].scales[i];
+                sw_u_sc[cluster][i] = ub.blocks[0].scales[i];
+            }
+            barrier();
+
+            for (uint jc = 0u; jc < mc; jc++) {
+                const uint token = stok[jc];
+                const uint xb = token * blocks_per_row + b;
+                const float xd = pc.x.blocks[xb].d;
+                int lg = 0;
+                int lu = 0;
+                for (uint seg = 0u; seg < 4u; seg++) {
+                    const uint c = seg * 8u + pack;
+                    const uint pg = uint(sw_g_qs[cluster][c]);
+                    const uint pu = uint(sw_u_qs[cluster][c]);
+                    const uint gsigns = iq2xs_signs(pg >> 9u);
+                    const uint usigns = iq2xs_signs(pu >> 9u);
+                    const uint64_t ggrid = IQ2XS_GRID[pg & 511u];
+                    const uint64_t ugrid = IQ2XS_GRID[pu & 511u];
+                    const uint ggl = uint(ggrid & 0xffffffffu);
+                    const uint ggh = uint(ggrid >> 32u);
+                    const uint ugl = uint(ugrid & 0xffffffffu);
+                    const uint ugh = uint(ugrid >> 32u);
+                    const uint gsb = uint(sw_g_sc[cluster][c >> 2u]);
+                    const uint usb = uint(sw_u_sc[cluster][c >> 2u]);
+                    const int gscale = int(2u *
+                        ((c & 3u) < 2u ? (gsb & 15u) : (gsb >> 4u)) + 1u);
+                    const int uscale = int(2u *
+                        ((c & 3u) < 2u ? (usb & 15u) : (usb >> 4u)) + 1u);
+                    uint qg0 = 0u;
+                    uint qg1 = 0u;
+                    uint qu0 = 0u;
+                    uint qu1 = 0u;
+                    uint xb0 = 0u;
+                    uint xb1 = 0u;
+                    for (uint k = 0u; k < 4u; k++) {
+                        const int g0 = int((ggl >> (8u * k)) & 255u);
+                        const int g1 = int((ggh >> (8u * k)) & 255u);
+                        const int u0 = int((ugl >> (8u * k)) & 255u);
+                        const int u1 = int((ugh >> (8u * k)) & 255u);
+                        const int sg0 = (gsigns & (1u << k)) != 0u ? -g0 : g0;
+                        const int sg1 = (gsigns & (1u << (k + 4u))) != 0u ? -g1 : g1;
+                        const int su0 = (usigns & (1u << k)) != 0u ? -u0 : u0;
+                        const int su1 = (usigns & (1u << (k + 4u))) != 0u ? -u1 : u1;
+                        qg0 |= (uint(sg0) & 255u) << (8u * k);
+                        qg1 |= (uint(sg1) & 255u) << (8u * k);
+                        qu0 |= (uint(su0) & 255u) << (8u * k);
+                        qu1 |= (uint(su1) & 255u) << (8u * k);
+                        xb0 |= (uint(pc.x.blocks[xb].qs[c * 8u + k]) & 255u) << (8u * k);
+                        xb1 |= (uint(pc.x.blocks[xb].qs[c * 8u + 4u + k]) & 255u) << (8u * k);
+                    }
+                    lg += (dotPacked4x8EXT(int(qg0), int(xb0)) +
+                           dotPacked4x8EXT(int(qg1), int(xb1))) * gscale;
+                    lu += (dotPacked4x8EXT(int(qu0), int(xb0)) +
+                           dotPacked4x8EXT(int(qu1), int(xb1))) * uscale;
+                }
+                const int bsg = subgroupClusteredAdd(lg, 8u);
+                const int bsu = subgroupClusteredAdd(lu, 8u);
+                if (pack == 0u) {
+                    acc_g[cluster][jc] += f16_bits(sw_g_d[cluster]) * xd *
+                                          float(bsg);
+                    acc_u[cluster][jc] += f16_bits(sw_u_d[cluster]) * xd *
+                                          float(bsu);
+                }
+            }
+            barrier(); /* protect sw_* before the next block's stage */
+        }
+
+        if (pack == 0u) {
+            for (uint jc = 0u; jc < mc; jc++) {
+                const uint dst = (stok[jc] * pc.n_slots + sslot[jc]) *
+                                 pc.out_dim + row;
+                pc.dst_gate.v[dst] = acc_g[cluster][jc] * 0.125f;
+                pc.dst_up.v[dst] = acc_u[cluster][jc] * 0.125f;
+            }
+        }
+        barrier(); /* protect acc_* before the next chunk's init */
+    }
+}

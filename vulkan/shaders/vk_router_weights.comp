@@ -1,0 +1,50 @@
+// vk_router_weights.comp — router weight normalization, mirror of Metal
+// kernel_dsv4_router_weights_one (6 threads, one token) and the M3 batch
+// fusion kernel (6 threads per token): gather the selected experts'
+// probabilities, clamp the denominator to 6.103515625e-5, and scale by
+// expert_weight_scale (1.5 for DS4F):
+//   w[i] = p[selected[i]] / max(sum_j p[selected[j]], 6.103515625e-5) * scale
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) readonly buffer RefI32 { int v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 probs;    // f32 [n_tokens][n_expert]
+    RefI32 selected; // i32 [n_tokens][n_expert_used]
+    RefF32W weights; // f32 [n_tokens][n_expert_used]
+    uint n_expert;
+    uint n_expert_used;  // 6
+    uint n_tokens;
+    float scale;
+} pc;
+
+layout(local_size_x = 6, local_size_y = 1, local_size_z = 1) in;
+
+shared float psum[6];
+
+void main() {
+    const uint token = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    if (token >= pc.n_tokens || tid >= pc.n_expert_used) return;
+
+    const float p = pc.probs.v[token * pc.n_expert +
+                               uint(pc.selected.v[token * pc.n_expert_used + tid])];
+    psum[tid] = p;
+    barrier();
+
+    if (tid == 0u) {
+        float sum = 0.0f;
+        for (uint i = 0u; i < pc.n_expert_used; i++) {
+            sum += psum[i];
+        }
+        sum = max(sum, 6.103515625e-5f);
+        for (uint i = 0u; i < pc.n_expert_used; i++) {
+            pc.weights.v[token * pc.n_expert_used + i] =
+                psum[i] / sum * pc.scale;
+        }
+    }
+}

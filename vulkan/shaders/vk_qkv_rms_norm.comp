@@ -1,0 +1,89 @@
+// vk_qkv_rms_norm.comp — fused Q/KV RMSNorm (decode path).
+//
+// Mirrors Metal kernel_dsv4_qkv_rms_norm_f32_4 exactly: grid (rows, 2) —
+// workgroup (row, task), task 0 = Q, task 1 = KV; each thread accumulates
+// float4 dot products over its strided chunk, per-wave subgroupAdd, a
+// 32-entry shared array combines the waves (lane l reads slot l; zeroed
+// slots contribute 0), scale = 1/sqrt(mean(x^2)+eps), out = (x*scale)*w
+// with w read from the imported model map. 128 threads per workgroup
+// (Metal uses pow2 threads(q_n); idle lanes contribute exactly 0 to the
+// sums, so results are bit-identical).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 q_src;   // f32 [rows][q_n]
+    RefF32 q_w;     // f32 [q_n]  (model map)
+    RefF32W q_dst;  // f32 [rows][q_n]
+    RefF32 kv_src;  // f32 [rows][kv_n]
+    RefF32 kv_w;    // f32 [kv_n] (model map)
+    RefF32W kv_dst; // f32 [rows][kv_n]
+    uint q_n;
+    uint kv_n;
+    uint rows;
+    float eps;
+    uint pad;
+} pc;
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+shared float ssum[32];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint task = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint nthreads = gl_WorkGroupSize.x;
+    if (row >= pc.rows || task > 1u) return;
+
+    if (tid < 32u) ssum[tid] = 0.0f;
+    barrier();
+
+    const bool kv_task = task != 0u;
+    const uint n = kv_task ? pc.kv_n : pc.q_n;
+    const uint n4 = n / 4u;
+    const uint base = row * n;
+
+    RefF32 x = kv_task ? pc.kv_src : pc.q_src;
+    RefF32 w = kv_task ? pc.kv_w : pc.q_w;
+    RefF32W y = kv_task ? pc.kv_dst : pc.q_dst;
+
+    float sumf = 0.0f;
+    for (uint i = tid; i < n4; i += nthreads) {
+        const uint b = base + 4u * i;
+        const vec4 v = vec4(x.v[b + 0u], x.v[b + 1u], x.v[b + 2u], x.v[b + 3u]);
+        sumf += dot(v, v);
+    }
+    sumf = subgroupAdd(sumf);
+
+    barrier();
+    if (subgroupElect()) ssum[gl_SubgroupID] = sumf;
+    barrier();
+
+    /* Metal reads shmem[tiisg] — one slot per LANE (lanes >= nwaves read
+     * the zeroed init), so the final subgroupAdd sums each wave's partial
+     * exactly once. Reading ssum[tid/32] would give every lane of a wave
+     * the same slot and multiply the total by 32. */
+    sumf = ssum[gl_SubgroupInvocationID];
+    sumf = subgroupAdd(sumf);
+
+    const float scale = 1.0f / sqrt(sumf / float(n) + pc.eps);
+
+    for (uint i = tid; i < n4; i += nthreads) {
+        const uint b = base + 4u * i;
+        const vec4 v = vec4(x.v[b + 0u], x.v[b + 1u], x.v[b + 2u], x.v[b + 3u]);
+        const vec4 wv = vec4(w.v[4u * i + 0u], w.v[4u * i + 1u],
+                             w.v[4u * i + 2u], w.v[4u * i + 3u]);
+        const vec4 o = (v * scale) * wv;
+        y.v[b + 0u] = o.x;
+        y.v[b + 1u] = o.y;
+        y.v[b + 2u] = o.z;
+        y.v[b + 3u] = o.w;
+    }
+}

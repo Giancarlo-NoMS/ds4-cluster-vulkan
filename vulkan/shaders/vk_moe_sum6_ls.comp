@@ -1,0 +1,167 @@
+// vk_moe_sum6_ls.comp — OT-5.2 routed-expert Q2_K down projection with
+// the token's mid staged in LDS. The prefill sum6 re-read the mid rows
+// 2x256x per token (25 GB/layer of the ~26 GB total — measured
+// 247 ms/layer in the real prefill vs ~5 ms of weight traffic).
+//
+// Workgroup = 1 token x 6 expert slots x 256 rows (grid (ne0/256,
+// n_tokens, 1), 256 threads = 8 wave32). Phase 1: the mid rows of the
+// FIRST 4 slots (4 x 2048 floats = 32 KB, the LDS limit) are staged
+// into LDS; slots 4-5 read the mid directly (their rows are re-read
+// per workgroup but the traffic is 2/6 of the baseline's). Phase 2:
+// wave w owns rows [rb*256 + w*32, +32); lane l owns VALUE l of every
+// 32-value chunk (consecutive LDS reads, no bank conflict; the
+// baseline's lane mapping reads strided -> 32-way conflict on LDS).
+// The per-row accumulator spans ALL SIX slots (the baseline's sumf
+// does the same) and the write happens once per row, AFTER the slot
+// loop: an early version wrote inside the slot loop and overwrote —
+// out[row] must be the sum over slots, and the 2-slot-group grid
+// would also overwrite between workgroups.
+//
+// The per-lane accumulation order changes (element-wise d/dmin terms
+// vs the baseline's grouped acc1/acc2/sumy) — NOT bit-exact, well
+// within the MoE 2e-3 tolerance (plan.md §7.2 #25). The mid rows
+// already carry the route weights (baked by the pair tail), so this
+// kernel only computes out[row] = sum_slot W_down_slot * mid[slot].
+//
+// Numerics: fp32 accumulators, same Q2_K nibble/scales/d/dmin math.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_NV_explicit_typecast : require
+
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefI32 { int v[]; };
+layout(buffer_reference, std430) readonly buffer RefU8 { uint8_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    uint64_t down_base; // device address VALUE of expert 0's down rows
+    RefF32 mid;         // f32 [n_tokens][n_expert][expert_mid_dim]
+    uint64_t mid_raw;   // raw address of mid (unused; layout compat)
+    RefF32W dst;        // f32 [n_tokens][out_dim]
+    RefI32 selected;    // i32 [n_tokens][n_expert] expert ids
+    uint ne00;          // expert_mid_dim (2048)
+    uint ne0;           // out_dim (4096)
+    uint nb01;          // down row bytes (84 * ne00/256)
+    uint nb02;          // down expert bytes (expert stride)
+    uint ne02;          // n_total_expert (id bounds)
+    uint mid_row_bytes; // expert_mid_dim * 4
+    uint mid_token_bytes; // n_expert * expert_mid_dim * 4
+    uint n_tokens;
+    uint n_expert;
+    int tp_base;    /* TP-EP: first owned expert id (0 when world<2) */
+    int tp_count;   /* TP-EP: owned expert count (0 = no split) */
+    uint64_t addend; /* shared-expert contribution added to the output
+                      * (Metal tp_addend; 0 = none) */
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+shared float mid_lds[8192];  /* 4 slots x 2048 = 32 KB (host-guarded) */
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = tid & 31u;
+    const uint w = tid >> 5u;              /* wave = 32-row block */
+    const uint token = gl_WorkGroupID.y;
+    const uint rb = gl_WorkGroupID.x;      /* 256-row block */
+
+    /* Phase 1: stage the FIRST 4 slots' mid rows into LDS (coalesced).
+     * n_expert <= 6 (host-guarded); slots 4-5 read the mid directly. */
+    const uint mid_floats = pc.ne00 * 4u;
+    const uint n_slots = min(pc.n_expert, 4u);
+    for (uint i = tid; i < pc.ne00 * n_slots; i += 256u)
+        mid_lds[i] = pc.mid.v[token * (pc.mid_token_bytes >> 2u) + i];
+    barrier();
+
+    const uint nb = pc.ne00 / 32u;         /* 64 chunks per slot */
+    const uint r0 = rb * 256u + w * 32u;
+
+    for (uint rr = 0u; rr < 32u; rr++) {
+        float acc = 0.0f;
+        for (uint s = 0u; s < 6u; s++) {
+            const uint slot = s;
+            if (slot >= pc.n_expert) continue;
+            const int exp_id = pc.selected.v[token * pc.n_expert + slot];
+            if (exp_id < 0 || uint(exp_id) >= pc.ne02) continue;
+            uint expo = uint(exp_id);
+            if (pc.tp_count > 0) {
+                /* TP-EP ownership: only the resident contiguous range is
+                 * mapped at down_base; non-owned experts are the peer's. */
+                if (expo < uint(pc.tp_base) || expo >= uint(pc.tp_base + pc.tp_count)) continue;
+                expo -= uint(pc.tp_base);
+            }
+            const uint64_t dbase = pc.down_base +
+                                   uint64_t(expo) * pc.nb02 +
+                                   (uint64_t)r0 * pc.nb01;
+            const uint64_t brow = dbase + (uint64_t)rr * pc.nb01;
+            for (uint c = 0u; c < nb; c++) {
+                const float yl = (s < 4u)
+                    ? mid_lds[s * pc.ne00 + c * 32u + lane]
+                    : pc.mid.v[token * (pc.mid_token_bytes >> 2u) +
+                               s * pc.ne00 + c * 32u + lane];
+                /* The DS4F Q2_K layout is INTERLEAVED (not the stock
+                 * v/4 byte mapping): the pair (mid value v, qs u16,
+                 * nibble) of the baseline kernel is, for v = 128*iq +
+                 * 8*ir + 32*k + j (j = v%8, k = (v/8)%4, ir = (v/32)%4,
+                 * iq = v/128): u16 = 16*iq + 4*ir + 4*k + j/2; even j
+                 * uses nibble 2*k of that u16 (acc1), odd j uses nibble
+                 * 2*k+8 scaled by 1/256 (acc2); scale =
+                 * scales[8*iq + ir/2 + 2*k]; factor = 1/4^k; the dmin
+                 * term uses the scale's high nibble. */
+                const uint v = (c % 8u) * 32u + lane; /* value in the row */
+                const uint b = c / 8u;             /* block within the row */
+                const uint j = v & 7u;
+                /* v = 128*iq + 8*ir + 32*k + j -> k = (v>>5)&3 (the
+                 * 32*k term), ir = (v>>3)&3 (the 8*ir term). */
+                const uint k = (v >> 5u) & 3u;
+                const uint ir = (v >> 3u) & 3u;
+                const uint iq = v >> 7u;
+                const uint64_t blk = brow + (uint64_t)b * 84u;
+                /* The baseline loads ONE u16 per (i = 0,2,4,6) and uses
+                 * its nibbles 2k/2k+8 for ALL FOUR groups k: u16 =
+                 * qs_off + i/2 = 16*iq + 4*ir + j/2 (NO 4k term). */
+                const uint u16i = 16u * iq + 4u * ir + (j >> 1u);
+                const uint q = uint(RefU16(blk + 16u).v[u16i]);
+                const uint sc = uint(RefU8(blk).v[8u * iq + (ir >> 1u) +
+                                                   2u * k]);
+                const float dall =
+                    float(unpackFloat2x16(uint(RefU16(blk + 80u).v[0])).x);
+                const float dmin =
+                    float(unpackFloat2x16(uint(RefU16(blk + 80u).v[1])).x) *
+                    (1.0f / 16.0f);
+                float qv;
+                if ((j & 1u) == 0u) {
+                    qv = float((q >> (2u * k)) & 0x3u);
+                } else {
+                    /* Odd j: the baseline accumulates q & (3 << 2k+8)
+                     * (the SHIFTED value) and divides by 256 in the
+                     * tail: qv = ((q >> (2k+8)) & 3) * 4^k. */
+                    qv = float((q >> (2u * k + 8u)) & 0x3u);
+                }
+                /* The baseline's /4^k tail factor cancels the 4^k the
+                 * (q & 3<<2k) shift leaves in the nibble value: the
+                 * effective per-element value is (q >> 2k) & 3 with NO
+                 * factor (same for the even and odd j). */
+                acc += dall * qv * float(sc & 0x0fu) * yl -
+                       dmin * float(sc & 0xf0u) * yl;
+            }
+        }
+        /* ONE write per row, after ALL six slots (the baseline's sumf
+         * accumulates over slots the same way). */
+        const float tot = subgroupAdd(acc);
+        if (lane == 0u) {
+            float addv = 0.0f;
+            if (pc.addend != 0ul)
+                addv = RefF32(pc.addend).v[token * pc.ne0 + r0 + rr];
+            pc.dst.v[token * pc.ne0 + r0 + rr] = tot + addv;
+        }
+    }
+}

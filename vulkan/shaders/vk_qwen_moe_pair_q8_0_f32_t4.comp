@@ -1,0 +1,121 @@
+// vk_qwen_moe_pair_q8_0_f32_t4.comp — Qwen routed-expert gate+up pair with
+// expert-major T4 tiles (PROTOTYPE, audit §8 campanha #2).
+//
+// Numeric contract: exactly the current production selected kernel
+// (vk_matvec_q8_0_f32_selected.comp): Q8_0 weight rows dequantized (f16 d,
+// int8 qs) dotted against the direct F32 activation, no activation
+// quantization, same per-(token,slot) output layout
+// [n_tokens*n_slots][out_dim].  The T4 tile only changes WHO reads the
+// weight: up to 4 entries (token,slot) of the same expert share one
+// gate/up block load per lane instead of re-reading it once per entry.
+//
+// Grid: (ceil(out_dim/4), ntiles, 1); 32x4 threads = 4 wave32 subgroups,
+// one output row per subgroup.  Lane = weight block index mod 32; each lane
+// loads its gate+up Q8_0 blocks once per iteration and reuses them for the
+// <=4 tile entries.  Tiles are consecutive T4 chunks of one expert's
+// expert-major rowlist (entries = {token, slot, expert, 0}).
+//
+// Push constant: 96 B.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+struct block_q8_0 { uint16_t d; int8_t qs[32]; };
+
+layout(buffer_reference, std430) readonly buffer RefQ8 { block_q8_0 blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefF32X { float v[]; };
+layout(buffer_reference, std430) buffer RefF32Out { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefU64 gate_bases;   /* absolute address per owned expert */
+    RefU64 up_bases;
+    RefF32X x;           /* f32 [n_tokens][in_dim] */
+    RefF32Out dst_gate;  /* f32 [n_tokens*n_slots][out_dim] */
+    RefF32Out dst_up;
+    RefU32 entries;      /* u32x4 {token, slot, expert, 0} */
+    RefU32 offsets;      /* u32 [n_owned + 1] */
+    RefU32 tile_expert;  /* u32 [ntiles] */
+    RefU32 tile_entry0;  /* u32 [ntiles] */
+    RefU32 tile_count;   /* u32 [1] */
+    uint in_dim;
+    uint out_dim;
+    uint n_slots;
+    uint n_tokens;
+} pc;
+
+#define TILE_M 4u
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+float f16_bits(uint16_t bits) { return unpackFloat2x16(uint(bits)).x; }
+
+void main() {
+    const uint tile_id = gl_WorkGroupID.y;
+    if (tile_id >= pc.tile_count.v[0]) return;
+    const uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    if (row >= pc.out_dim) return;
+
+    const uint expert = pc.tile_expert.v[tile_id];
+    const uint e0 = pc.tile_entry0.v[tile_id];
+    const uint m = min(TILE_M, pc.offsets.v[expert + 1u] - e0);
+
+    uint tok[TILE_M];
+    uint slot[TILE_M];
+    for (uint t = 0u; t < TILE_M; t++) {
+        tok[t] = 0u; slot[t] = 0u;
+        if (t < m) {
+            tok[t] = pc.entries.v[(e0 + t) * 4u + 0u];
+            slot[t] = pc.entries.v[(e0 + t) * 4u + 1u];
+        }
+    }
+
+    const uint blocks = pc.in_dim / 32u;
+    if (blocks == 0u) return;
+    const uint64_t goff = pc.gate_bases.v[expert] +
+                          uint64_t(row) * uint64_t(blocks) * 34u;
+    const uint64_t uoff = pc.up_bases.v[expert] +
+                          uint64_t(row) * uint64_t(blocks) * 34u;
+
+    float gacc[TILE_M];
+    float uacc[TILE_M];
+    for (uint t = 0u; t < TILE_M; t++) { gacc[t] = 0.0f; uacc[t] = 0.0f; }
+
+    for (uint b = lane; b < blocks; b += 32u) {
+        block_q8_0 gblk = RefQ8(goff + uint64_t(b) * 34u).blocks[0];
+        block_q8_0 ublk = RefQ8(uoff + uint64_t(b) * 34u).blocks[0];
+        const float gd = f16_bits(gblk.d);
+        const float ud = f16_bits(ublk.d);
+        for (uint t = 0u; t < TILE_M; t++) {
+            if (t >= m) continue;
+            const uint xb = tok[t] * pc.in_dim + b * 32u;
+            float gp = 0.0f;
+            float up = 0.0f;
+            for (uint i = 0u; i < 32u; i++) {
+                const float xv = pc.x.v[xb + i];
+                gp += float(gblk.qs[i]) * xv;
+                up += float(ublk.qs[i]) * xv;
+            }
+            gacc[t] += gd * gp;
+            uacc[t] += ud * up;
+        }
+    }
+
+    for (uint t = 0u; t < TILE_M; t++) {
+        if (t >= m) continue;
+        const float g = subgroupAdd(gacc[t]);
+        const float u = subgroupAdd(uacc[t]);
+        if (lane == 0u) {
+            const uint idx = tok[t] * pc.n_slots + slot[t];
+            pc.dst_gate.data[idx * pc.out_dim + row] = g;
+            pc.dst_up.data[idx * pc.out_dim + row] = u;
+        }
+    }
+}

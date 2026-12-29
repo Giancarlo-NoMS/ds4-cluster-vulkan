@@ -1,0 +1,27 @@
+// vk_router_bias_add.comp — probs += bias into a scratch row (Metal bin add
+// before the general-path top-k). Grid over n_expert * n_tokens.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 src;   // f32 [n_tokens][n]
+    RefF32 bias;  // f32 [n]
+    RefF32W dst;  // f32 [n_tokens][n]
+    uint n;
+    uint n_tokens;
+    uint pad0, pad1;
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    const uint n_elem = pc.n * pc.n_tokens;
+    if (gid >= n_elem) return;
+    const uint d = gid % pc.n;
+    pc.dst.v[gid] = pc.src.v[gid] + pc.bias.v[d];
+}

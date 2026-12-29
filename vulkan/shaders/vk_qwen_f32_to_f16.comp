@@ -1,0 +1,84 @@
+// vk_qwen_f32_to_f16.comp — pack an even F32 row into IEEE-F16 or BF16 words.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefU32W { uint v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 src;
+    RefU32W dst;
+    uint n;
+    uint packed_type; // 1 = IEEE-F16, 2 = BF16
+    uint n_rows;
+    /* A05: rows [n_rows, n_rows_pad) are zero-filled.  The coopmat
+     * attention loads whole 16-row key blocks, so the padded tail must
+     * be defined even though the score mask hides it (a masked P=0 times
+     * an uninitialized V can still poison the accumulator with NaN/Inf).
+     * 0 keeps the original "exactly n_rows" contract. */
+    uint n_rows_pad;
+    /* A03: gather source row (raw_start + row) % raw_cap instead of row.
+     * The coopmat kernel reads a linear key axis while the production raw
+     * cache is a ring; raw_cap == 0 disables the gather. */
+    uint gather;
+    uint raw_cap;
+    uint raw_start;
+    uint pad2;
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+uint f16_bits(float x) {
+    const uint bits = floatBitsToUint(x);
+    const uint sign = (bits >> 16) & 0x8000u;
+    const uint exp8 = (bits >> 23) & 0xffu;
+    const uint mant = bits & 0x7fffffu;
+    const int e = int(exp8) - 127 + 15;
+    if (exp8 == 0xffu)
+        return sign | 0x7c00u | (mant != 0u ? 0x0200u : 0u);
+    if (e >= 0x1f)
+        return sign | 0x7c00u;
+    if (e <= 0) {
+        const uint sm = mant | 0x800000u;
+        const int shift = 14 - e;
+        if (shift >= 25) return sign;
+        uint h = sm >> shift;
+        const uint halfway = 1u << (shift - 1);
+        const uint rem = sm & ((1u << shift) - 1u);
+        if (rem > halfway || (rem == halfway && (h & 1u) != 0u)) h++;
+        return sign | h;
+    }
+    uint h = (uint(e) << 10) | (mant >> 13);
+    const uint rem = mant & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) h++;
+    return sign | h;
+}
+
+uint bf16_bits(float x) {
+    uint bits = floatBitsToUint(x);
+    const uint lsb = (bits >> 16u) & 1u;
+    bits += 0x7fffu + lsb;
+    return bits >> 16u;
+}
+
+void main() {
+    const uint pair = gl_GlobalInvocationID.x;
+    const uint row = gl_WorkGroupID.y;
+    const uint i = pair * 2u;
+    const uint rows_pad = pc.n_rows_pad == 0u ? pc.n_rows : pc.n_rows_pad;
+    if (i >= pc.n || row >= rows_pad) return;
+    const uint dst = row * (pc.n / 2u) + pair;
+    if (row >= pc.n_rows) {
+        pc.dst.v[dst] = 0u;   /* zero the padded key rows (f16 0.0) */
+        return;
+    }
+    const uint src_row = pc.gather != 0u
+        ? (pc.raw_start + row) % pc.raw_cap : row;
+    const uint src = src_row * pc.n + i;
+    const uint lo = pc.packed_type == 2u ? bf16_bits(pc.src.v[src])
+                                        : f16_bits(pc.src.v[src]);
+    const uint hi = pc.packed_type == 2u ? bf16_bits(pc.src.v[src + 1u])
+                                        : f16_bits(pc.src.v[src + 1u]);
+    pc.dst.v[dst] = lo | (hi << 16);
+}

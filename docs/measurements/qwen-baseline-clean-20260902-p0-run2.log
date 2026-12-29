@@ -1,0 +1,112 @@
+ds4: Linux vulkan backend set oom_score_adj=1000
+ds4: cooperative-matrix shapes (14, showing 14): 16x16x16 16x16x16 16x16x16 16x16x16 16x16x16 16x16x16 16x16x16 16x16x16 16x16x16 16x16x16 16x16x16 16x16x16 16x16x16 16x16x16
+ds4: pipeline cache loaded (1898352 bytes)
+ds4: Vulkan backend: AMD Radeon 780M Graphics (RADV PHOENIX) (device subgroup 64, pipelines subgroup 32, min host import align 4096, coopmat available, integer-dot4 available)
+ds4: pipeline warm-up: 129 pipelines in 0.0 s
+ds4: vulkan model arena copy: 46.55 / 73.45 GiB
+ds4: vulkan model arena copy: 73.44 / 73.45 GiB
+ds4: arena page touch chunk 1/2 (47664 MiB @ off 10980448): 122.1 ms ok
+ds4: arena page touch chunk 2/2 (27540 MiB @ off 49990775808): 70.5 ms ok
+ds4: Qwen4Exp Vulkan GPU-only executor active: model graph on GPU; CPU limited to host control and sampling; quantized matvecs + GDN recurrence + PLE gather staging + one-node GPU executor
+ds4: Qwen Vulkan policy: prefill=auto_chunk/default | moe_rowlists=quarantined | output_tiled=quarantined | output_argmax=quarantined | dp4/rows4/router_parallel=auto(capability) | use DS4_QWEN_EXPERIMENTAL_* for quarantined A/B
+ds4: Qwen Vulkan policy detail: capability-driven selection (device integer-dot4=auto, clustered=auto, wave32=auto); override via DS4_QWEN_DISABLE_* or DS4_QWEN_EXPERIMENTAL_* only
+ds4: memory: KV 0.20 GiB (raw 0.20 + compressed 0.00) + buffers 0.00 GiB = 0.20 GiB context
+ds4: memory detail: ctx=32768 prefill_cap=4096 raw_kv_rows=4352 compressed_kv_rows=3 backend=vulkan
+ds4: Qwen QSA cache mode=kv-bf16 k_f16=0 v_f16=0 k_bf16=1 v_bf16=1 hybrid=0 hot_window=0 index_f16=0 index_bf16=0
+ds4: Qwen Vulkan prefill autotune: ctx=32768 MemAvailable=14.41 GiB scratch/token=0.88 MiB selected=128
+ds4: Qwen Vulkan GDN bridge enabled: persistent state 108.00 MiB
+ds4: Q8_0 matvec LOAD_MODE=0 (0=scalar i8, 1=uvec4 windows)
+ds4: Q8_0 matvec tiled kernel (n_tok=75)
+ds4: Qwen Q5_K x Q8_K packed integer-dot rows4 path active
+ds4: Qwen D3 GDN projection no-barrier mode active
+ds4: Qwen GDN ssm_out Q6_K x Q8_K default path active
+ds4: Qwen Q6_K x Q8_K packed integer-dot rows4 path active
+ds4: Qwen router parallel subgroup reduction active
+ds4: Qwen IQ2_XS selected rows4 Wave32 path active
+ds4: Qwen IQ4_NL selected rows4 Wave32 path active
+ds4: Qwen Q6_K x F32 shared-activation rows4 path active
+ds4: Qwen IQ3_XXS selected rows4 Wave32 path active
+ds4: Qwen Q4_K x Q8_K packed integer-dot rows4 path active
+processing 75 input tokens: 1/75 (1.3%)
+processing 75 input tokens: 2/75 (2.7%)
+processing 75 input tokens: 3/75 (4.0%)
+processing 75 input tokens: 4/75 (5.3%)
+processing 75 input tokens: 5/75 (6.7%)
+processing 75 input tokens: 6/75 (8.0%)
+processing 75 input tokens: 7/75 (9.3%)
+processing 75 input tokens: 8/75 (10.7%)
+processing 75 input tokens: 9/75 (12.0%)
+processing 75 input tokens: 10/75 (13.3%)
+processing 75 input tokens: 11/75 (14.7%)
+processing 75 input tokens: 12/75 (16.0%)
+processing 75 input tokens: 13/75 (17.3%)
+processing 75 input tokens: 14/75 (18.7%)
+processing 75 input tokens: 15/75 (20.0%)
+processing 75 input tokens: 16/75 (21.3%)
+processing 75 input tokens: 17/75 (22.7%)
+processing 75 input tokens: 18/75 (24.0%)
+processing 75 input tokens: 19/75 (25.3%)
+processing 75 input tokens: 20/75 (26.7%)
+processing 75 input tokens: 21/75 (28.0%)
+processing 75 input tokens: 22/75 (29.3%)
+processing 75 input tokens: 23/75 (30.7%)
+processing 75 input tokens: 24/75 (32.0%)
+processing 75 input tokens: 25/75 (33.3%)
+processing 75 input tokens: 26/75 (34.7%)
+processing 75 input tokens: 27/75 (36.0%)
+processing 75 input tokens: 28/75 (37.3%)
+processing 75 input tokens: 29/75 (38.7%)
+processing 75 input tokens: 30/75 (40.0%)
+processing 75 input tokens: 31/75 (41.3%)
+processing 75 input tokens: 32/75 (42.7%)
+processing 75 input tokens: 33/75 (44.0%)
+processing 75 input tokens: 34/75 (45.3%)
+processing 75 input tokens: 35/75 (46.7%)
+processing 75 input tokens: 36/75 (48.0%)
+processing 75 input tokens: 37/75 (49.3%)
+processing 75 input tokens: 38/75 (50.7%)
+processing 75 input tokens: 39/75 (52.0%)
+processing 75 input tokens: 40/75 (53.3%)
+processing 75 input tokens: 41/75 (54.7%)
+processing 75 input tokens: 42/75 (56.0%)
+processing 75 input tokens: 43/75 (57.3%)
+processing 75 input tokens: 44/75 (58.7%)
+processing 75 input tokens: 45/75 (60.0%)
+processing 75 input tokens: 46/75 (61.3%)
+processing 75 input tokens: 47/75 (62.7%)
+processing 75 input tokens: 48/75 (64.0%)
+processing 75 input tokens: 49/75 (65.3%)
+processing 75 input tokens: 50/75 (66.7%)
+processing 75 input tokens: 51/75 (68.0%)
+processing 75 input tokens: 52/75 (69.3%)
+processing 75 input tokens: 53/75 (70.7%)
+processing 75 input tokens: 54/75 (72.0%)
+processing 75 input tokens: 55/75 (73.3%)
+processing 75 input tokens: 56/75 (74.7%)
+processing 75 input tokens: 57/75 (76.0%)
+processing 75 input tokens: 58/75 (77.3%)
+processing 75 input tokens: 59/75 (78.7%)
+processing 75 input tokens: 60/75 (80.0%)
+processing 75 input tokens: 61/75 (81.3%)
+processing 75 input tokens: 62/75 (82.7%)
+processing 75 input tokens: 63/75 (84.0%)
+processing 75 input tokens: 64/75 (85.3%)
+processing 75 input tokens: 65/75 (86.7%)
+processing 75 input tokens: 66/75 (88.0%)
+processing 75 input tokens: 67/75 (89.3%)
+processing 75 input tokens: 68/75 (90.7%)
+processing 75 input tokens: 69/75 (92.0%)
+processing 75 input tokens: 70/75 (93.3%)
+processing 75 input tokens: 71/75 (94.7%)
+processing 75 input tokens: 72/75 (96.0%)
+processing 75 input tokens: 73/75 (97.3%)
+processing 75 input tokens: 74/75 (98.7%)
+processing 75 input tokens: 75/75 (100.0%)
+Weds4: Qwen4Exp Vulkan GDN front-end active: QKV/z/alpha/beta projections + causal convolution on GPU (Q/K/V/z/history/coefficients remain device-resident)
+ds4: Qwen4Exp Vulkan GDN output projection active: ssm_out on GPU (resident executor keeps block device-resident)
+ds4: Qwen4Exp Vulkan MoE router active: F32 gate_inp on device, logits kept on device for top-10 selection
+ds4: Qwen4Exp Vulkan MoE device router active: 512-expert top-10, address-table selected IQ2_XS/IQ4_NL bodies and weighted reduction remain on device
+ds4: Qwen4Exp Vulkan shared expert active: Q5_K/Q6_K gate/up SwiGLU + Q8_0 down on device; device-combine may keep the final result resident
+ need answer in Portuguese. User asks: "Explique resumidamente o que é o sistema ENSO, El Niño, La Niña e neutralidade." Need concise explanation. Need final. Ensure accurate: ENSO = El Ni
+ds4: generation stop reason=limit token=none generated=48 think=high
+ds4: prefill: 14.38 t/s, generation: 10.48 t/s

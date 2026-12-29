@@ -1,0 +1,78 @@
+// vk_qwen_iq4_nl_dequant_bf16.comp — one-time IQ4_NL -> BF16 shadow
+// conversion for the Phase 3 predequant GEMM economics.
+//
+// Reads the production IQ4_NL layout (18-byte blocks: f16 d + 16 packed
+// nibble bytes; element e<16 = low nibble of qs[e], element 16+e = high
+// nibble of qs[e]) with the same kvalues_iq4nl LUT as the matvec kernels,
+// computes w = d * lut[q] in F32 and rounds to BF16 (RNE).  The shadow is
+// row-major [out_dim][in_dim] BF16, so block id == row*blocks_per_row+block
+// keeps the exact production element order.
+//
+// One invocation converts one IQ4_NL block (32 weights).  The conversion is
+// an explicit numerical-contract change (BF16 rounds the F32 dequantized
+// value); it exists to amortize against many-token native GEMMs.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+struct block_iq4_nl {
+    uint16_t d;
+    uint8_t  qs[16];
+};
+
+layout(buffer_reference, std430) readonly buffer RefIQ4 {
+    block_iq4_nl blocks[];
+};
+layout(buffer_reference, std430) writeonly buffer RefU32 {
+    uint data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefIQ4 w;
+    RefU32 dst;
+    uint n_blocks;
+    uint pad;
+} pc;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const int kvalues_iq4nl[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113);
+
+float f16_bits(uint16_t bits) {
+    return unpackFloat2x16(uint(bits)).x;
+}
+
+/* F32 -> BF16 round-to-nearest-even on the 16 high bits. */
+uint f32_to_bf16(float x) {
+    const uint b = floatBitsToUint(x);
+    const uint lsb = (b >> 16u) & 1u;
+    return (b + 0x7fffu + lsb) >> 16u;
+}
+
+void main() {
+    const uint id = gl_GlobalInvocationID.x;
+    if (id >= pc.n_blocks) return;
+    const block_iq4_nl blk = pc.w.blocks[id];
+    const float d = f16_bits(blk.d);
+    uint packed[16];
+    /* pair k holds elements (2k, 2k+1); elements 0..15 are the low nibbles
+     * of qs[0..15], elements 16..31 the high nibbles. */
+    for (uint k = 0u; k < 8u; k++) {
+        const uint lo0 = uint(blk.qs[2u * k]) & 15u;
+        const uint lo1 = uint(blk.qs[2u * k + 1u]) & 15u;
+        packed[k] = f32_to_bf16(d * float(kvalues_iq4nl[lo0])) |
+                 (f32_to_bf16(d * float(kvalues_iq4nl[lo1])) << 16u);
+        const uint hi0 = uint(blk.qs[2u * k]) >> 4u;
+        const uint hi1 = uint(blk.qs[2u * k + 1u]) >> 4u;
+        packed[8u + k] = f32_to_bf16(d * float(kvalues_iq4nl[hi0])) |
+                      (f32_to_bf16(d * float(kvalues_iq4nl[hi1])) << 16u);
+    }
+    const uint base = id * 16u;
+    for (uint i = 0u; i < 16u; i++)
+        pc.dst.data[base + i] = packed[i];
+}

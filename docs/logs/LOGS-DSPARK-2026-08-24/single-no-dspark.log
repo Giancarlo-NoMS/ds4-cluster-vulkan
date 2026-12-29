@@ -1,0 +1,33 @@
+ds4: Linux cuda backend set oom_score_adj=1000
+ds4: pipeline cache loaded (875808 bytes)
+ds4: Vulkan backend: AMD Radeon 760M Graphics (RADV PHOENIX) (device subgroup 64, pipelines subgroup 32, min host import align 4096, coopmat available)
+ds4: pipeline warm-up: 71 pipelines in 0.0 s
+ds4: Vulkan backend: ds4_gpu_set_streaming_expert_cache_budget() not implemented yet
+ds4: vulkan model arena copy: 73.69 / 80.76 GiB
+ds4: vulkan model arena copy: 77.57 / 80.76 GiB
+ds4: vulkan model arena copy: 80.76 / 80.76 GiB
+ds4: arena page touch chunk 1/3 (75459 MiB @ off 5333824): 235.0 ms ok
+ds4: arena page touch chunk 2/3 (3971 MiB @ off 79130395840): 12.1 ms ok
+ds4: arena page touch chunk 3/3 (3266 MiB @ off 83295085376): 11.2 ms ok
+ds4: CUDA preparing model tensor mappings
+ds4: CUDA prepared model tensor mappings 16.37 GiB
+ds4: CUDA prepared model tensor mappings 32.07 GiB
+ds4: CUDA prepared model tensor mappings 48.43 GiB
+ds4: CUDA prepared model tensor mappings 64.13 GiB
+ds4: CUDA prepared model tensor mappings 80.24 GiB
+ds4: CUDA startup model preparation covered 80.76 GiB of tensor spans in 0.000s
+ds4: cuda backend initialized for graph diagnostics
+ds4: memory: KV 0.46 GiB (raw 0.36 + compressed 0.11) + buffers 0.06 GiB + resident model 80.76 GiB = 81.29 GiB planned
+ds4: memory detail: ctx=8192 prefill_cap=4096 raw_kv_rows=4352 compressed_kv_rows=2050 backend=cuda
+ds4: memory: KV 0.46 GiB (raw 0.36 + compressed 0.11) + buffers 0.06 GiB = 0.53 GiB context
+ds4: memory detail: ctx=8192 prefill_cap=4096 raw_kv_rows=4352 compressed_kv_rows=2050 backend=cuda
+ds4: using GPU graph generation with graph prefill
+ds4: Q8_0 matvec LOAD_MODE=0 (0=scalar i8, 1=uvec4 windows)
+ds4: Vulkan backend: ds4_gpu_attn_q_b_f16_head_rms_rope_tail_tensor() not implemented yet
+ds4: push-constant block for pipeline 0x5630112f7410 (vk_rms_norm_spv) contains a zero 64-bit word at offset 8 (device-address 0 write risk, run-16 fault class) qwords: ffff80153ca00000 0000000000000000 ffff80153ca00000 0000048000000200 00000000358637bd
+ds4: Vulkan backend: ds4_gpu_attention_output_q8_batch_f16_tensor() not implemented yet
+ds4: MoE shaders OT-3 (bfe halves+unroll) (DS4_VK_MOE_LOAD_MODE=4)
+ds4: Vulkan backend: ds4_gpu_matmul_q8_0_f16_out_tensor() not implemented yet
+ds4: gpu prefill layer 1/43ds4: gpu prefill layer 2/43ds4: gpu prefill layer 3/43ds4: gpu prefill layer 4/43ds4: gpu prefill layer 5/43ds4: gpu prefill layer 6/43ds4: gpu prefill layer 7/43ds4: gpu prefill layer 8/43ds4: gpu prefill layer 9/43ds4: gpu prefill layer 10/43ds4: gpu prefill layer 11/43ds4: gpu prefill layer 12/43ds4: gpu prefill layer 13/43ds4: gpu prefill layer 14/43ds4: gpu prefill layer 15/43ds4: gpu prefill layer 16/43ds4: gpu prefill layer 17/43ds4: gpu prefill layer 18/43ds4: gpu prefill layer 19/43ds4: gpu prefill layer 20/43ds4: gpu prefill layer 21/43ds4: gpu prefill layer 22/43ds4: gpu prefill layer 23/43ds4: gpu prefill layer 24/43ds4: gpu prefill layer 25/43ds4: gpu prefill layer 26/43ds4: gpu prefill layer 27/43ds4: gpu prefill layer 28/43ds4: gpu prefill layer 29/43ds4: gpu prefill layer 30/43ds4: gpu prefill layer 31/43ds4: gpu prefill layer 32/43ds4: gpu prefill layer 33/43ds4: gpu prefill layer 34/43ds4: gpu prefill layer 35/43ds4: gpu prefill layer 36/43ds4: gpu prefill layer 37/43ds4: gpu prefill layer 38/43ds4: gpu prefill layer 39/43ds4: gpu prefill layer 40/43ds4: gpu prefill layer 41/43ds4: gpu prefill layer 42/43ds4: gpu prefill layer 43/43
+ds4: Vulkan backend: ds4_gpu_matmul_f16_pair_compressor_store_tensor() not implemented yet
+ds4: prefill: 9.47 t/s, generation: 7.85 t/s

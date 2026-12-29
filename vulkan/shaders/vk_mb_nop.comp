@@ -1,0 +1,30 @@
+// vk_mb_nop.comp — trivial read-modify-write kernel for the in-tree
+// Phase-5 microbenchmarks (tests/test_vk_microbench.c): measures the
+// real cost of ds4_vk_barrier_shader_cb and the per-dispatch engine
+// path on the target GPU. Not used by the engine.
+//
+// Grid (gx, 1, 1), 64 threads/workgroup. Thread i of workgroup w:
+//   out[w*64+i] = in[w*64+i] * 2.0 + 1.0
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 in_buf;
+    RefF32W out_buf;
+    uint n;
+    uint pad;
+} pc;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i < pc.n) {
+        pc.out_buf.v[i] = pc.in_buf.v[i] * 2.0f + 1.0f;
+    }
+}

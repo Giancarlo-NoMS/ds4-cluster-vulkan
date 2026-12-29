@@ -1,0 +1,133 @@
+// vk_matvec_q8_0_f32_rows2.comp — HC decode Q8_0 matvec, two output rows/WG.
+//
+// This is deliberately a small geometry-only variant of vk_matvec_q8_0:
+// one Wave32 keeps two independent output accumulators while sharing the
+// already-good F32 activation loads.  The Q8_0 weight representation and
+// scalar weight transaction path are unchanged.
+//
+// Geometry: local_size_x = 32, one wave per (two output rows, token).
+// lane/4 selects one of eight Q8_0 blocks in an iteration and lane%4
+// selects its eight-value slice.  Each activation vec4 is loaded once and
+// consumed by both row accumulators.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_NV_explicit_typecast : require
+
+struct block_q8_0 {
+    uint16_t d;
+    int8_t qs[32];
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ8Blocks {
+    block_q8_0 blocks[];
+};
+
+layout(buffer_reference, std430) readonly buffer RefF32v4 {
+    vec4 data[];
+};
+
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefQ8Blocks w;
+    uint64_t w_raw;
+    RefF32v4 x;
+    RefF32Out dst;
+    uint ne00;
+    uint ne01;
+    uint n_tok;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint ix = lane / 4u;
+    const uint il = lane % 4u;
+    const uint row0 = gl_WorkGroupID.x * 2u;
+    const uint row1 = row0 + 1u;
+    const uint tok = gl_WorkGroupID.y;
+
+    if (row0 >= pc.ne01 || tok >= pc.n_tok) return;
+
+    const bool row1_valid = row1 < pc.ne01;
+    const uint nb = pc.ne00 / 32u;
+    const uint row0_blocks = row0 * nb;
+    const uint row1_blocks = row1 * nb;
+    const uint xrow = tok * pc.ne00;
+    const uint qb = ix;
+
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+
+    for (uint ib = qb; ib < nb; ib += 8u) {
+        // This is the only activation load for the two output rows.
+        const uint e0 = xrow + ib * 32u + il * 8u;
+        const vec4 yl0 = pc.x.data[e0 / 4u];
+        const vec4 yl1 = pc.x.data[e0 / 4u + 1u];
+
+        // Keep the production scalar weight access pattern.  Loading the
+        // aggregate block here makes ACO materialize unused bytes and turns
+        // the isolation test into a weight-transaction experiment.
+        const int q00 = int(pc.w.blocks[row0_blocks + ib].qs[il * 8u + 0u]);
+        const int q01 = int(pc.w.blocks[row0_blocks + ib].qs[il * 8u + 1u]);
+        const int q02 = int(pc.w.blocks[row0_blocks + ib].qs[il * 8u + 2u]);
+        const int q03 = int(pc.w.blocks[row0_blocks + ib].qs[il * 8u + 3u]);
+        const int q04 = int(pc.w.blocks[row0_blocks + ib].qs[il * 8u + 4u]);
+        const int q05 = int(pc.w.blocks[row0_blocks + ib].qs[il * 8u + 5u]);
+        const int q06 = int(pc.w.blocks[row0_blocks + ib].qs[il * 8u + 6u]);
+        const int q07 = int(pc.w.blocks[row0_blocks + ib].qs[il * 8u + 7u]);
+        const float d0 = unpackFloat2x16(
+            uint(pc.w.blocks[row0_blocks + ib].d)).x;
+        const float dot0 = float(q00) * yl0.x +
+                           float(q01) * yl0.y +
+                           float(q02) * yl0.z +
+                           float(q03) * yl0.w +
+                           float(q04) * yl1.x +
+                           float(q05) * yl1.y +
+                           float(q06) * yl1.z +
+                           float(q07) * yl1.w;
+        sum0 += dot0 * d0;
+
+        // row1_valid is workgroup-uniform.  The branch exists only for the
+        // odd-output tail and prevents an invalid final-row weight read.
+        if (row1_valid) {
+            const int q10 = int(pc.w.blocks[row1_blocks + ib].qs[il * 8u + 0u]);
+            const int q11 = int(pc.w.blocks[row1_blocks + ib].qs[il * 8u + 1u]);
+            const int q12 = int(pc.w.blocks[row1_blocks + ib].qs[il * 8u + 2u]);
+            const int q13 = int(pc.w.blocks[row1_blocks + ib].qs[il * 8u + 3u]);
+            const int q14 = int(pc.w.blocks[row1_blocks + ib].qs[il * 8u + 4u]);
+            const int q15 = int(pc.w.blocks[row1_blocks + ib].qs[il * 8u + 5u]);
+            const int q16 = int(pc.w.blocks[row1_blocks + ib].qs[il * 8u + 6u]);
+            const int q17 = int(pc.w.blocks[row1_blocks + ib].qs[il * 8u + 7u]);
+            const float d1 = unpackFloat2x16(
+                uint(pc.w.blocks[row1_blocks + ib].d)).x;
+            const float dot1 = float(q10) * yl0.x +
+                               float(q11) * yl0.y +
+                               float(q12) * yl0.z +
+                               float(q13) * yl0.w +
+                               float(q14) * yl1.x +
+                               float(q15) * yl1.y +
+                               float(q16) * yl1.z +
+                               float(q17) * yl1.w;
+            sum1 += dot1 * d1;
+        }
+    }
+
+    const float total0 = subgroupAdd(sum0);
+    const float total1 = subgroupAdd(sum1);
+    if (lane == 0u) {
+        pc.dst.data[tok * pc.ne01 + row0] = total0;
+        if (row1_valid)
+            pc.dst.data[tok * pc.ne01 + row1] = total1;
+    }
+}

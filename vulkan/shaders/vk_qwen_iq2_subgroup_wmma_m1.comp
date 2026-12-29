@@ -1,0 +1,201 @@
+// Benchmark-only IQ2_XS M=1 execution-engine candidate.
+//
+// This is intentionally not a rows4 variant: one Wave64 workgroup owns one
+// expert/output tile (16 columns) and stages a repeated activation row and a
+// decoded IQ2 tile in LDS before an INT8 cooperative-matrix product.  The
+// integer dot and per-16-value IQ2 scale are retained; no production selector
+// uses this shader.
+
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_NV_explicit_typecast : require
+#extension GL_GOOGLE_include_directive : require
+
+struct block_iq2_xs {
+    uint16_t d;
+    uint16_t qs[32];
+    uint8_t scales[8];
+};
+
+struct block_q8_k_packed {
+    float d;
+    uint qs[64];
+    int16_t bsums[16];
+};
+
+layout(buffer_reference, std430) readonly buffer RefIQ2XS {
+    block_iq2_xs blocks[];
+};
+layout(buffer_reference, std430) readonly buffer RefQ8KPacked {
+    block_q8_k_packed blocks[];
+};
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) buffer RefF32Out { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefIQ2XS w;
+    RefQ8KPacked x;
+    RefU32 selected;
+    RefF32Out dst;
+    uint64_t expert_stride_blocks;
+    uint in_dim;
+    uint out_dim;
+    uint n_slots;
+    uint n_tokens;
+    uint n_total_experts;
+    uint64_t expert_bases;
+    uint use_expert_bases;
+    uint pad;
+} pc;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#include "iq2xs_tables.inc"
+
+coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> cm_a;
+coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> cm_b;
+coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cm_c;
+
+shared int8_t a_tile[256];
+shared int8_t b_tile[256];
+shared int block_dot[256];
+shared uint sw_qs[16][2];
+shared uint sw_scale[16];
+shared uint sw_d[16];
+shared float sx_d;
+shared uint s_expert;
+
+float f16_bits(uint16_t bits) {
+    return unpackFloat2x16(uint(bits)).x;
+}
+
+uint iq2xs_signs(uint sign_code) {
+    return sign_code ^ ((bitCount(sign_code) & 1u) << 7u);
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint flat_id = gl_WorkGroupID.y;
+    const uint col0 = gl_WorkGroupID.x * 16u;
+    const bool valid = flat_id < pc.n_tokens * pc.n_slots;
+    const uint token = flat_id / pc.n_slots;
+    const uint blocks_per_row = pc.in_dim / 256u;
+    const uint x_base = token * blocks_per_row;
+
+    if (lane == 0u && valid)
+        s_expert = pc.selected.v[flat_id];
+    barrier();
+    const uint expert = s_expert;
+    const bool expert_valid = valid && expert < pc.n_total_experts;
+    float acc = 0.0f;
+
+    for (uint block = 0u; block < blocks_per_row; ++block) {
+        int block_acc = 0;
+        if (lane == 0u && expert_valid)
+            sx_d = pc.x.blocks[x_base + block].d;
+        barrier();
+
+        // One Wave64 cooperatively computes one 16-column output tile.  The
+        // sixteen A rows are the same M=1 activation row, which mirrors the
+        // padded WMMA tile used by the llama subgroup path.
+        for (uint pair = 0u; pair < 16u; ++pair) {
+            const uint k0 = pair * 16u;
+
+            if (expert_valid && lane < 16u) {
+                const uint out_col = col0 + lane;
+                if (out_col < pc.out_dim) {
+                    const uint row_block = out_col * blocks_per_row + block;
+                    block_iq2_xs wb;
+                    if (pc.use_expert_bases != 0u) {
+                        const uint64_t addr = pc.expert_bases +
+                            uint64_t(expert) * uint64_t(pc.expert_stride_blocks) * 74ul +
+                            uint64_t(row_block) * 74ul;
+                        wb = RefIQ2XS(addr).blocks[0];
+                    } else {
+                        const uint bi = expert * uint(pc.expert_stride_blocks) + row_block;
+                        wb = pc.w.blocks[bi];
+                    }
+                    sw_qs[lane][0] = uint(wb.qs[pair * 2u]);
+                    sw_qs[lane][1] = uint(wb.qs[pair * 2u + 1u]);
+                    sw_scale[lane] = uint(wb.scales[(pair * 2u) >> 2u]);
+                    sw_d[lane] = uint(wb.d);
+                } else {
+                    sw_qs[lane][0] = 0u;
+                    sw_qs[lane][1] = 0u;
+                    sw_scale[lane] = 0u;
+                    sw_d[lane] = 0x3c00u;
+                }
+            }
+
+            // The packed Q8_K block has 256 signed bytes.  The lane-stride
+            // copy below materializes A as sixteen repeated rows.
+            for (uint e = lane; e < 256u; e += 64u) {
+                const uint k = k0 + (e & 15u);
+                const uint qword = pc.x.blocks[x_base + block].qs[k >> 2u];
+                a_tile[e] = int8_t((qword >> (8u * (k & 3u))) & 255u);
+            }
+            barrier();
+
+            for (uint e = lane; e < 256u; e += 64u) {
+                const uint kr = e >> 4u;
+                const uint col = e & 15u;
+                const uint qentry = pair * 2u + (kr >> 3u);
+                const uint value = kr & 7u;
+                const uint qword = sw_qs[col][qentry & 1u];
+                const uint grid_index = qword & 511u;
+                const uint signs = iq2xs_signs(qword >> 9u);
+                const uint64_t grid = IQ2XS_GRID[grid_index];
+                const uint word = value < 4u ? uint(grid & 0xfffffffful) : uint(grid >> 32u);
+                const uint mag = (word >> (8u * (value & 3u))) & 255u;
+                const uint neg = (signs & (1u << value)) != 0u ? 1u : 0u;
+                b_tile[e] = int8_t(neg != 0u ? (0u - mag) : mag);
+            }
+            barrier();
+
+            cm_c = coopmat<int, gl_ScopeSubgroup, 16, 16,
+                           gl_MatrixUseAccumulator>(0);
+            coopMatLoad(cm_a, a_tile, 0u, 16u,
+                        gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(cm_b, b_tile, 0u, 16u,
+                        gl_CooperativeMatrixLayoutRowMajor);
+            cm_c = coopMatMulAdd(cm_a, cm_b, cm_c);
+            coopMatStore(cm_c, block_dot, 0u, 16u,
+                         gl_CooperativeMatrixLayoutRowMajor);
+            barrier();
+
+            if (expert_valid && lane == 0u) {
+                // lane 0 owns column 0; the following scalar update is done
+                // by the corresponding first 16 lanes after the barrier.
+            }
+            if (expert_valid && lane < 16u) {
+                const uint sb = sw_scale[lane];
+                const uint nibble = ((pair * 2u & 3u) < 2u) ?
+                    (sb & 15u) : (sb >> 4u);
+                const int scale = int(2u * nibble + 1u);
+                // Keep the per-256-value integer grouping used by the
+                // production rows4 shader.  Applying d and 1/8 only after
+                // all sixteen K16 tiles also makes the exact candidate
+                // witness bit-identical for the integer contract.
+                block_acc += block_dot[lane] * scale;
+            }
+            barrier();
+        }
+        if (expert_valid && lane < 16u) {
+            precise float dprod = f16_bits(uint16_t(sw_d[lane])) * sx_d;
+            acc += dprod * float(block_acc) * 0.125f;
+        }
+        barrier();
+    }
+
+    if (expert_valid && lane < 16u && col0 + lane < pc.out_dim)
+        pc.dst.data[flat_id * pc.out_dim + col0 + lane] = acc;
+}

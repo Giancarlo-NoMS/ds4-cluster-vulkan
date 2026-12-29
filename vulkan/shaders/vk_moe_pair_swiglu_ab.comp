@@ -1,0 +1,233 @@
+// vk_moe_pair_swiglu_ab.comp — Phase-5 A/B variant of vk_moe_pair_swiglu:
+// uvec4 row-window weight loads + vec4 x loads (the LOAD_MODE=3
+// configuration), hardcoded WITHOUT a specialization constant: RADV
+// miscompiled the spec-constant variant of these kernels for some
+// inputs, so the scalar and AB variants live in separate files and the
+// host selects the file (DS4_VK_MOE_LOAD_MODE).
+//
+// Grid (row_groups, n_tokens, n_expert): identical geometry to the
+// scalar file; only the load section differs. The dequant math is
+// shared with the scalar file (same (idx32, sign32, d_bits) semantics).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_NV_explicit_typecast : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "iq2_tables.inc"
+
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefI32 { int v[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32V4 { uvec4 v[]; };
+layout(buffer_reference, std430) readonly buffer RefF32V4 { vec4 v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    uint64_t gate_base; // device address VALUE of expert 0's gate rows
+    uint64_t up_base;   // device address VALUE of expert 0's up rows
+    RefF32 x;           // f32 [n_tokens][expert_in_dim]
+    uint64_t x_raw;     // raw address of x (vec4 window path)
+    RefF32W dst_gate;   // f32 [n_tokens][n_expert][expert_mid_dim]
+    RefF32W dst_up;     // f32 [n_tokens][n_expert][expert_mid_dim]
+    RefF32W dst_mid;    // f32 [n_tokens][n_expert][expert_mid_dim]
+    RefF32 weights;     // f32 [n_tokens][n_expert] route weights
+    RefI32 selected;    // i32 [n_tokens][n_expert] expert ids
+    uint ne00;          // expert_in_dim (4096)
+    uint ne0;           // expert_mid_dim (2048)
+    uint ne00_tok;      // expert_in_dim * 4 (x token stride, bytes)
+    uint nb01;          // gate row bytes (66 * ne00/256)
+    uint nb02;          // gate expert bytes (expert stride)
+    uint ne02;          // n_total_expert (id bounds)
+    float clamp;
+    uint n_expert;
+    int tp_base;    /* TP-EP: first owned expert id (0 when world<2) */
+    int tp_count;   /* TP-EP: owned expert count (0 = no split) */
+} pc;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+/* Extract the u32 at byte offset o (o even <= 18, o+4 <= 22) from the
+ * two aligned 16 B windows w (bytes [0,16)) and wn (bytes [16,32)). */
+uint u32_at(uvec4 w, uvec4 wn, uint o) {
+    const uint c = o >> 2u;
+    const uint s = (o & 3u) << 3u;
+    uint lo, hi;
+    if (c < 3u) { lo = w[c]; hi = w[c + 1u]; }
+    else if (c == 3u) { lo = w[3u]; hi = wn[0u]; }
+    else { lo = wn[0u]; hi = wn[1u]; }
+    return s == 0u ? lo : ((lo >> s) | (hi << (32u - s)));
+}
+
+shared uint64_t svalues[256];
+shared uint ssigns[128];
+
+void main() {
+    const uint slot = gl_WorkGroupID.z;
+    const uint token = gl_WorkGroupID.y;
+    const uint r0 = gl_WorkGroupID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sg = gl_SubgroupID;
+
+    for (uint i = lane + sg * 32u; i < 256u; i += 64u) {
+        svalues[i] = IQ2S_GRID[i];
+    }
+    for (uint i = lane + sg * 32u; i < 128u; i += 64u) {
+        ssigns[i] = IQ2S_KSIGNS[i];
+    }
+    barrier();
+
+    const uint NSG = 2u;
+    const uint NR0 = 4u;
+    const uint first_row = (r0 * NSG + sg) * NR0;
+    const uint nb = pc.ne00 / 256u;
+    const uint nb32 = nb * 8u;
+
+    const uint addr_idx = token * pc.n_expert + slot;
+    const int exp_id = pc.selected.v[addr_idx];
+    if (exp_id < 0 || uint(exp_id) >= pc.ne02) return;
+    uint expo = uint(exp_id);
+    if (pc.tp_count > 0) {
+        /* TP-EP ownership: only the resident contiguous range is mapped
+         * at the base pointers; non-owned experts are the peer's. */
+        if (expo < uint(pc.tp_base) || expo >= uint(pc.tp_base + pc.tp_count)) return;
+        expo -= uint(pc.tp_base);
+    }
+    const uint64_t eoff = uint64_t(expo) * pc.nb02;
+    const uint64_t goff = pc.gate_base + eoff +
+                          (uint64_t)first_row * pc.nb01;
+    const uint64_t uoff = pc.up_base + eoff +
+                          (uint64_t)first_row * pc.nb01;
+
+    const uint ix = lane;
+
+    float sumg[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float sumu[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+    for (uint ib32 = ix; ib32 < nb32; ib32 += 32u) {
+        float yl[32];
+        /* vec4 x: 8 aligned vec4 loads instead of 32 scalar floats. */
+        const uint x4 = ib32 * 8u + token * (pc.ne00_tok >> 4u);
+        for (uint i = 0u; i < 8u; i++) {
+            const vec4 xv = RefF32V4(pc.x_raw).v[x4 + i];
+            yl[4u * i + 0u] = xv.x;
+            yl[4u * i + 1u] = xv.y;
+            yl[4u * i + 2u] = xv.z;
+            yl[4u * i + 3u] = xv.w;
+        }
+
+        const uint ibl = ib32 / 8u;
+        const uint ib = ib32 % 8u;
+        const uint qb = 2u + 8u * ib;
+        const uint ro = 66u * ibl + qb;     /* chunk byte offset in row */
+        const uint w0 = ro >> 4u;           /* first 16 B window */
+        const uint m = ro & 15u;            /* byte offset within window */
+
+        for (uint row = 0u; row < NR0; row++) {
+            const uint64_t gb = goff + (uint64_t)ibl * 66u +
+                                (uint64_t)row * pc.nb01;
+            const uint64_t ub = uoff + (uint64_t)ibl * 66u +
+                                (uint64_t)row * pc.nb01;
+
+            uint idxg, signg, idxu, signu, dg_bits, du_bits;
+            {
+                /* uvec4 row-window loads. The window index w0 is relative
+                 * to the 16 B-aligned expert base (goff/uoff: 66 B block
+                 * strides are 2 mod 16, so the BLOCK base is NOT aligned
+                 * -- anchoring to gb would shift the window by 66*ibl);
+                 * the row advance (row*nb01) is a multiple of 16. */
+                const uint64_t gwin = goff + (uint64_t)row * pc.nb01 +
+                                      (uint64_t)(w0 << 4u);
+                const uint64_t uwin = uoff + (uint64_t)row * pc.nb01 +
+                                      (uint64_t)(w0 << 4u);
+                RefU32V4 gw = RefU32V4(gwin);
+                RefU32V4 uw = RefU32V4(uwin);
+                const uvec4 g4 = gw.v[0];
+                const uvec4 u4 = uw.v[0];
+                if (m > 8u) {
+                    RefU32V4 gwn = RefU32V4(gwin + 16u);
+                    RefU32V4 uwn = RefU32V4(uwin + 16u);
+                    const uvec4 gn = gwn.v[0];
+                    const uvec4 un = uwn.v[0];
+                    idxg = u32_at(g4, gn, m);
+                    signg = u32_at(g4, gn, m + 4u);
+                    idxu = u32_at(u4, un, m);
+                    signu = u32_at(u4, un, m + 4u);
+                } else {
+                    const uvec4 z = uvec4(0u);
+                    idxg = u32_at(g4, z, m);
+                    signg = u32_at(g4, z, m + 4u);
+                    idxu = u32_at(u4, z, m);
+                    signu = u32_at(u4, z, m + 4u);
+                }
+                dg_bits = uint(RefU16(gb).v[0]);
+                du_bits = uint(RefU16(ub).v[0]);
+            }
+
+            const float dg = float(unpackFloat2x16(dg_bits).x) *
+                             (0.5f + float(signg >> 28u));
+            const float du = float(unpackFloat2x16(du_bits).x) *
+                             (0.5f + float(signu >> 28u));
+
+            float sg_acc = 0.0f;
+            float su_acc = 0.0f;
+            const uint gidx0 = idxg & 0xffu;
+            const uint gidx1 = (idxg >> 8u) & 0xffu;
+            const uint gidx2 = (idxg >> 16u) & 0xffu;
+            const uint gidx3 = idxg >> 24u;
+            const uint uidx0 = idxu & 0xffu;
+            const uint uidx1 = (idxu >> 8u) & 0xffu;
+            const uint uidx2 = (idxu >> 16u) & 0xffu;
+            const uint uidx3 = idxu >> 24u;
+            for (uint l = 0u; l < 4u; ++l) {
+                const uint64_t gride = svalues[l == 0u ? gidx0 :
+                                           (l == 1u ? gidx1 :
+                                            (l == 2u ? gidx2 : gidx3))];
+                const uint64_t gride_u = svalues[l == 0u ? uidx0 :
+                                             (l == 1u ? uidx1 :
+                                              (l == 2u ? uidx2 : uidx3))];
+                const uint signg_l = ssigns[(signg >> (7u * l)) & 127u];
+                const uint signu_l = ssigns[(signu >> (7u * l)) & 127u];
+                for (uint j = 0u; j < 8u; ++j) {
+                    const uint shift = 8u * j;
+                    const int gv = int((gride >> shift) & 0xffu);
+                    const int uv = int((gride_u >> shift) & 0xffu);
+                    const uint mask = 1u << j;
+                    sg_acc += yl[8u * l + j] * float(gv) *
+                              ((signg_l & mask) != 0u ? -1.0f : 1.0f);
+                    su_acc += yl[8u * l + j] * float(uv) *
+                              ((signu_l & mask) != 0u ? -1.0f : 1.0f);
+                }
+            }
+            sumg[row] += dg * sg_acc;
+            sumu[row] += du * su_acc;
+        }
+    }
+
+    const uint out_base = (token * pc.n_expert + slot) * pc.ne0;
+    for (uint row = 0u; row < NR0 && first_row + row < pc.ne0; ++row) {
+        const float g = subgroupAdd(sumg[row]);
+        const float u = subgroupAdd(sumu[row]);
+        if (lane == 0u) {
+            pc.dst_gate.v[out_base + first_row + row] = g * 0.25f;
+            pc.dst_up.v[out_base + first_row + row] = u * 0.25f;
+
+            float gv = g * 0.25f;
+            float uv = u * 0.25f;
+            if (pc.clamp > 1.0e-6f) {
+                gv = min(gv, pc.clamp);
+                uv = clamp(uv, -pc.clamp, pc.clamp);
+            }
+            const float silu = gv / (1.0f + exp(-gv));
+            pc.dst_mid.v[out_base + first_row + row] =
+                silu * uv * pc.weights.v[addr_idx];
+        }
+    }
+}

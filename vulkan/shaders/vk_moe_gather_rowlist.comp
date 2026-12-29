@@ -1,0 +1,136 @@
+// vk_moe_gather_rowlist.comp — ROWLISTS v2 pre-pass (expert-major).
+//
+// AUDIT-2026-08-18-prefill-eficiencias §5.1/§6.1 (fix I1): the MoE prefill
+// re-streams each selected expert's gate/up/down rows from DRAM once per
+// (token,slot) — 350 tok x 6 slots x 7.08 MB x 43 = 638 GB/chunk — because
+// the iteration is token-major and a 7 MB expert working set does not fit
+// the ~2 MB L2. The fix: a pre-pass that evaluates the router output
+// (selected/weights) and emits a DENsE list of owned (token,slot) pairs
+// GROUPED BY EXPERT (expert-major), so the heavy MoE kernels iterate the
+// list and the ~N_tokens/n_experts hits of an expert become L2-adjacent.
+//
+// One workgroup of 256 threads, two micro-dispatches:
+//   mode 0: count the owned pairs per expert (atomicAdd on counts),
+//           then an in-workgroup Hillis-Steele exclusive scan of counts
+//           into offsets[0..n_owned] (offsets[n_owned] = total entries).
+//   mode 1: scatter the entries u32x4 {token, slot, expert_local,
+//           weight_bits} into the per-expert ranges (counts reused as the
+//           cursor; no reset needed between the two modes).
+// Entries are grouped by expert BY CONSTRUCTION (cursor per expert) — no
+// sort. Only OWNED pairs enter the list (TP-EP filter, tp_base/tp_count) —
+// the peer's experts and dead workgroups (audit I6) are excluded by
+// construction. n_owned <= 256 (DS4F) so one WG + sh[257] suffices.
+//
+// Visibility: counts are zeroed by the host (device-side vkCmdFillBuffer
+// before dispatch), and the ds4_vk_dispatch full barrier orders each
+// micro-dispatch against the next (and against the heavy kernels).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(buffer_reference, std430) readonly buffer RefI32 { int v[]; };
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefU32 { uint v[]; };
+
+/* 72 B push constants. MUST match gather_args_t in ds4_vulkan.c. */
+layout(push_constant, std430) uniform PC {
+    RefI32 selected;   /* i32 [n_tokens][n_expert] (route ids, -1 = invalid) */
+    RefF32 weights;    /* f32 [n_tokens][n_expert] route weights */
+    RefU32 counts;     /* u32 [n_owned]      (zeroed by host; cursor in mode 1) */
+    RefU32 offsets;    /* u32 [n_owned + 1]  (offsets[n_owned] = n_entries) */
+    RefU32 entries;    /* u32 [n_entries][4] (scatter target) */
+    RefU32 entry_of;   /* u32 [n_tokens*n_expert] entry idx/0xFFFFFFFF
+                        * (sum6 v2a combine: per-(token,slot) lookup) */
+    uint  n_tokens;
+    uint  n_expert;
+    uint  n_owned;
+    int   tp_base;     /* TP-EP: first owned expert id (0 when world<2) */
+    int   tp_count;    /* TP-EP: owned expert count (0 = no split) */
+    uint  mode;        /* 0 = count+scan, 1 = scatter */
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+shared uint sh[257];  /* scan scratch: n_owned <= 256, +1 guard */
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint n_pairs = pc.n_tokens * pc.n_expert;
+    const uint rebase = pc.tp_count > 0 ? uint(pc.tp_base) : 0u;
+
+    if (pc.mode == 0u) {
+        /* pass 0: entry_of = 0xFFFFFFFF for ALL pairs (the sum6 v2a
+         * combine reads it per (token,slot); absent pairs must be
+         * distinguishable for every layer). The scatter (mode 1)
+         * overwrites the OWNED pairs with their entry index. */
+        for (uint i = t; i < n_pairs; i += 256u)
+            pc.entry_of.v[i] = 0xFFFFFFFFu;
+        /* pass 1: count owned pairs (atomicAdd to global, device-scope) */
+        for (uint i = t; i < n_pairs; i += 256u) {
+            const int id = pc.selected.v[i];
+            if (id < 0) continue;
+            const uint e = uint(id);
+            if (pc.tp_count > 0 &&
+                (e < uint(pc.tp_base) || e >= uint(pc.tp_base + pc.tp_count)))
+                continue;
+            atomicAdd(pc.counts.v[e - rebase], 1u);
+        }
+        /* memoryBarrierBuffer + barrier: workgroup-wide availability of the
+         * global atomics before the scan reads them (portable; RADV -Os may
+         * collapse it). */
+        memoryBarrierBuffer();
+        barrier();
+        /* pass 2: exclusive scan counts -> offsets (Hillis-Steele in LDS) */
+        sh[t] = t < pc.n_owned ? pc.counts.v[t] : 0u;
+        memoryBarrierBuffer();
+        barrier();
+        for (uint s = 1u; s < 256u; s <<= 1u) {
+            uint add = 0u;
+            if (t >= s) add = sh[t - s];
+            memoryBarrierBuffer();
+            barrier();
+            sh[t] += add;
+            memoryBarrierBuffer();
+            barrier();
+        }
+        if (t <= pc.n_owned)
+            pc.offsets.v[t] = t == 0u ? 0u : sh[t - 1u];
+        /* FIX (rowlist sum6 v2a): offsets[n_owned] (the total) was never
+         * written — the write loop needs thread n_owned but local_size_x
+         * is 256 (threads 0..255). The scan's last element lives in
+         * sh[n_owned-1]; have the same last thread publish it. Without
+         * this, offsets[n_owned] = stale garbage: the phase-1 pair
+         * worked by luck (an uninitialized value >= n_entries), while
+         * the sum6 v2a partial early-out'd everything (<= 0) and the
+         * down_slots never got written -> out all zeros. */
+        if (t == pc.n_owned - 1u)
+            pc.offsets.v[pc.n_owned] = sh[pc.n_owned - 1u];
+        /* FIX (AUDIT §6.1 bug): the scatter reuses `counts` as its
+         * cursor via atomicAdd — it must START AT ZERO for idx =
+         * offsets[e] + 0,1,2..., but the count pass left it at N_e,
+         * which shifted every scatter by one full expert range (entries
+         * landed on the next expert's region). Reset it here (mode 0;
+         * the dispatch barrier orders the reset before mode 1). */
+        if (t < pc.n_owned) pc.counts.v[t] = 0u;
+    } else {
+        /* pass 3: scatter the owned pairs into the per-expert ranges */
+        for (uint i = t; i < n_pairs; i += 256u) {
+            const int id = pc.selected.v[i];
+            if (id < 0) continue;
+            const uint e = uint(id);
+            if (pc.tp_count > 0 &&
+                (e < uint(pc.tp_base) || e >= uint(pc.tp_base + pc.tp_count)))
+                continue;
+            const uint el = e - rebase;
+            const uint idx = pc.offsets.v[el] + atomicAdd(pc.counts.v[el], 1u);
+            const uint base = idx * 4u;
+            pc.entries.v[base + 0u] = i / pc.n_expert;   /* token   */
+            pc.entries.v[base + 1u] = i % pc.n_expert;   /* slot    */
+            pc.entries.v[base + 2u] = el;                /* expert local */
+            pc.entries.v[base + 3u] = floatBitsToUint(pc.weights.v[i]);
+            pc.entry_of.v[i] = idx;                      /* sum6 v2a */
+        }
+    }
+}

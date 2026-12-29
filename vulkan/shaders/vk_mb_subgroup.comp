@@ -1,0 +1,33 @@
+// vk_mb_subgroup.comp — OT-0.1 probe (plan_ot.md): writes gl_SubgroupSize
+// through a pipeline created by the NORMAL backend path
+// (ds4_vk_pipeline_get, which applies requiredSubgroupSize=32). The host
+// reads it back to learn the ACTUAL subgroup size of our pipelines.
+//
+// Motivation: the device reports subgroup 64 (RADV PHOENIX), and §7.5f#1
+// asks whether requiredSubgroupSize=32 is honored or silently falls back
+// to 64. Parity is size-agnostic (kernels only use subgroup reductions,
+// never hardcoded 32-lane layouts), but Wave32 halves VGPR pressure and
+// doubles useful wave slots on ALU-bound kernels.
+//
+// Grid (1,1,1), 64 threads. Thread i writes its subgroup size to out[i].
+// Not used by the engine.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(buffer_reference, std430) buffer RefU32W { uint v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefU32W out_buf;
+    uint n;
+    uint pad;
+} pc;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i < pc.n) pc.out_buf.v[i] = gl_SubgroupSize;
+}

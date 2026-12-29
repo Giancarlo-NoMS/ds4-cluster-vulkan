@@ -1,0 +1,43 @@
+// vk_tp_arrival.comp — TP gate arrival publish (Phase 6, run 11).
+//
+// One-lane dispatch that publishes the gate arrival with an
+// atomicExchange: the locked RMW bypasses the GPU's L1 and lands in the
+// shared L2, which is the coherence point the CPU service thread reads
+// (its wait loop clflushes the line every 4096 spins). vkCmdFillBuffer
+// compiles to a plain store that can sit in the GPU's L1 without
+// write-back — the CPU then never sees the arrival (pair runs 8-10:
+// gates after the first waited 57 s for an arrival that was written
+// microseconds after the gate encode). The GPU spin shader uses the same
+// atomic-bypass trick on the release word; the service thread clflushes
+// its release store for the same reason.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) coherent volatile buffer RefU32 { uint v[]; };
+// `coherent` is REQUIRED: without it the atomics/loads run at workgroup
+// scope against the GPU's L1, and the CPU's release store (the shared
+// L2) is never seen — the spin burned its whole bound while the release
+// sat in the L2 (pair run 19: layer 0 worked because its 1 ms release
+// landed before the spin's first L1-miss fetch; layer 1's 5 s release
+// was never observed and the RMW write-back of the stale L1 line even
+// clobbered it). Coherent memory makes every access go to the L2, the
+// coherence point the CPU's locked release store writes.
+
+layout(push_constant, std430) uniform PC {
+    RefU32 flag;   // arrival flag word (device address)
+    uint value;    // TAG|seq (or plain seq for row gates)
+} pc;
+
+layout(local_size_x = 1) in;
+
+void main() {
+    atomicExchange(pc.flag.v[0], pc.value);
+    /* Force the xchg out of the GPU's L1 into the shared L2: with the
+     * result discarded the LLVM backend can keep it as a plain L1 store
+     * (or the locked RMW stays in the L1 line) with no write-back, and
+     * the CPU service thread's clflush reads a stale L2 line forever
+     * (run 12: arrival written, 57 s unseen). The device-scope fence
+     * pushes the store to the L2 coherence point. */
+    memoryBarrierBuffer();
+}

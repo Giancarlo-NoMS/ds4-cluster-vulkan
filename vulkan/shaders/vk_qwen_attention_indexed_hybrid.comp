@@ -1,0 +1,108 @@
+// vk_qwen_attention_indexed_hybrid.comp — Qwen4Exp indexed attention with a
+// hot F32 window and cold F16 cache.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32  q;
+    RefU32  cold_key;
+    RefU32  cold_value;
+    RefF32  hot_key;
+    RefF32  hot_value;
+    RefU32  selected;
+    RefF32W dst;
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint n_selected;
+    uint hot_start;
+    uint hot_window;
+    float scale;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+shared float score_cache[2051];
+
+float load_f16(RefU32 p, uint index) {
+    const uint word = p.v[index >> 1u];
+    const vec2 pair = unpackHalf2x16(word);
+    return (index & 1u) == 0u ? pair.x : pair.y;
+}
+
+float load_key(uint cell, uint index) {
+    if (cell >= pc.hot_start) {
+        const uint hot_index = (cell % pc.hot_window) *
+                               pc.n_head_kv * pc.head_dim + index;
+        return pc.hot_key.v[hot_index];
+    }
+    return load_f16(pc.cold_key, cell * pc.n_head_kv * pc.head_dim + index);
+}
+
+float load_value(uint cell, uint index) {
+    if (cell >= pc.hot_start) {
+        const uint hot_index = (cell % pc.hot_window) *
+                               pc.n_head_kv * pc.head_dim + index;
+        return pc.hot_value.v[hot_index];
+    }
+    return load_f16(pc.cold_value, cell * pc.n_head_kv * pc.head_dim + index);
+}
+
+void main() {
+    const uint head = gl_WorkGroupID.x;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint hd = pc.head_dim;
+    const uint values_per_lane = hd / 32u;
+    const uint qbase = head * hd;
+    const uint kv_group = pc.n_head / pc.n_head_kv;
+    const uint kv_head = head / kv_group;
+
+    float qv[8];
+    for (uint i = 0u; i < 8u; i++)
+        qv[i] = i < values_per_lane ? pc.q.v[qbase + lane * 8u + i] : 0.0f;
+
+    float max_score = -3.402823466e+38f;
+    for (uint slot = 0u; slot < pc.n_selected; slot++) {
+        const uint cell = pc.selected.v[slot];
+        const uint base = (cell * pc.n_head_kv + kv_head) * hd;
+        float dot = 0.0f;
+        for (uint i = 0u; i < 8u; i++) {
+            if (i < values_per_lane)
+                dot += qv[i] * load_key(cell, base + lane * 8u + i -
+                                         cell * pc.n_head_kv * hd);
+        }
+        const float score = subgroupAdd(dot) * pc.scale;
+        max_score = max(max_score, score);
+        if (lane == 0u) score_cache[slot] = score;
+    }
+    max_score = subgroupMax(max_score);
+    barrier();
+
+    float total = 0.0f;
+    for (uint slot = 0u; slot < pc.n_selected; slot++) {
+        const float score = score_cache[slot];
+        if (lane == 0u) total += exp(score - max_score);
+    }
+    total = subgroupAdd(total);
+
+    for (uint i = 0u; i < 8u; i++) {
+        if (i >= values_per_lane) continue;
+        float value = 0.0f;
+        for (uint slot = 0u; slot < pc.n_selected; slot++) {
+            const uint cell = pc.selected.v[slot];
+            const uint base = (cell * pc.n_head_kv + kv_head) * hd;
+            const uint idx = base + lane * 8u + i;
+            const float score = score_cache[slot];
+            value += exp(score - max_score) *
+                     load_value(cell, idx - cell * pc.n_head_kv * hd);
+        }
+        pc.dst.v[qbase + lane * 8u + i] =
+            total == 0.0f ? 0.0f : value / total;
+    }
+}

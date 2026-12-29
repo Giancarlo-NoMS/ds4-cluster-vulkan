@@ -1,0 +1,26 @@
+// vk_comp_shift.comp — ratio-4 compressor state shift, mirror of Metal
+// kernel_dsv4_ratio4_shift_f32: rows 4..7 move to rows 0..3 (both state
+// tensors). Grid = 4*width threads.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32W st_kv;  // f32 [8][width]
+    RefF32W st_sc;  // f32 [8][width]
+    uint width;
+    uint pad0, pad1, pad2;
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    const uint n = 4u * pc.width;
+    if (gid >= n || pc.width == 0u) return;
+
+    pc.st_kv.v[gid] = pc.st_kv.v[n + gid];
+    pc.st_sc.v[gid] = pc.st_sc.v[n + gid];
+}

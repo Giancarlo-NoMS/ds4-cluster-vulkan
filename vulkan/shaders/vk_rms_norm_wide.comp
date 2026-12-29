@@ -1,0 +1,72 @@
+// vk_rms_norm_wide.comp — RMSNorm row kernels, wide geometry (256 lanes/row).
+//
+// Same math and weight addressing as vk_rms_norm.comp.  The row is reduced by
+// two subgroup stages plus LDS instead of a single 32-lane subgroupAdd, which
+// removes the 80-iteration serial loop per lane at the 2560-wide HC/PLE row
+// shape.  The reduction order changes, so the result can differ from the
+// narrow kernel by a last-ULP rounding; the path is selected only for the
+// 2560-wide learned-weight row shape (M=1 and grouped/batch rows).
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float data[]; };
+layout(buffer_reference, std430) buffer RefF32W { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32   x;      // f32 input (rows x n)
+    RefF32   w;      // f32 weight (n); has_w == 0 -> unused
+    RefF32W  dst;    // f32 output (rows x n)
+    uint n;          // row length
+    uint rows;       // number of rows
+    float eps;
+    uint has_w;
+    uint weight_per_row; // 0: shared w[i], 1: grouped/per-row weights
+    uint weight_row_count; // grouped rows; 0 is invalid when weight_per_row=1
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+const uint NORM_LANES = 256u;
+const uint NORM_WARPS = NORM_LANES / 32u;
+
+shared float s_part[NORM_WARPS];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) return;
+    const uint base = row * pc.n;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint wid = gl_SubgroupID;
+    const uint wlane = gl_SubgroupInvocationID;
+
+    float sum = 0.0f;
+    for (uint i = lane; i < pc.n; i += NORM_LANES) {
+        const float v = pc.x.data[base + i];
+        sum += v * v;
+    }
+    sum = subgroupAdd(sum);
+    if (wlane == 0u) s_part[wid] = sum;
+    barrier();
+    if (wid == 0u) {
+        float total = wlane < NORM_WARPS ? s_part[wlane] : 0.0f;
+        total = subgroupAdd(total);
+        if (wlane == 0u) s_part[0] = total;
+    }
+    barrier();
+
+    const float scale = 1.0f / sqrt(s_part[0] / float(pc.n) + pc.eps);
+
+    for (uint i = lane; i < pc.n; i += NORM_LANES) {
+        float v = pc.x.data[base + i] * scale;
+        if (pc.has_w != 0u) {
+            const uint weight_row = pc.weight_row_count != 0u
+                ? row % pc.weight_row_count : row;
+            const uint wi = pc.weight_per_row != 0u
+                ? weight_row * pc.n + i : i;
+            v *= pc.w.data[wi];
+        }
+        pc.dst.data[base + i] = v;
+    }
+}

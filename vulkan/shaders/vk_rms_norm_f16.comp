@@ -1,0 +1,83 @@
+// vk_rms_norm_f16.comp — RMSNorm plain with f16 output (folded into the
+// f16 matmul, DS4F prefill HC projection).
+//
+// Mirrors CUDA rms_norm_plain_f16_batch8_kernel (ds4_cuda.cu) math:
+//   scale = 1/sqrt(mean(x^2) + eps);  out = f16(x*scale)
+// One wave (32 lanes) per row; reduction = single subgroupAdd (same
+// geometry as vk_rms_norm.comp, which passes parity at 1e-4).
+// f32->f16 uses the manual RNE algorithm (RADV packHalf2x16 is RTZ —
+// see difficulty #17).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float data[]; };
+layout(buffer_reference, std430) buffer RefU16 { uint16_t data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 x;      // f32 input (rows x n)
+    RefU16 dst;    // f16 output (rows x n)
+    uint n;        // row length
+    uint rows;     // number of rows
+    float eps;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+/* f32 -> f16 bits, round-to-nearest-even (matches the CPU oracle and
+ * CUDA __float2half). */
+uint f16_bits(float v) {
+    const uint bits = floatBitsToUint(v);
+    const uint sign = (bits >> 16) & 0x8000u;
+    const int e = int((bits >> 23) & 0xffu) - 127 + 15;
+    const uint m = bits & 0x7fffffu;
+    uint h;
+    if (((bits >> 23) & 0xffu) == 0xffu) {
+        h = sign | 0x7c00u | (m != 0u ? 0x200u : 0u); /* inf/nan */
+    } else if (e >= 0x1f) {
+        h = sign | 0x7c00u;                           /* overflow -> inf */
+    } else if (e <= 0) {
+        const uint sm = m | 0x800000u;
+        const int shift = 14 - e;
+        if (shift >= 25) {
+            h = sign;
+        } else {
+            uint r = sm >> shift;
+            const uint rem = sm & ((1u << shift) - 1u);
+            const uint hbit = 1u << (shift - 1);
+            if (rem > hbit || (rem == hbit && (r & 1u) != 0u)) r++;
+            h = sign | r;
+        }
+    } else {
+        h = (uint(e) << 10) | (m >> 13);
+        const uint rem = m & 0x1fffu;
+        if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) h++;
+        h = sign | h;
+    }
+    return h;
+}
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) return;
+    const uint base = row * pc.n;
+    const uint lane = gl_LocalInvocationID.x;
+
+    float sum = 0.0f;
+    for (uint i = lane; i < pc.n; i += 32u) {
+        const float v = pc.x.data[base + i];
+        sum += v * v;
+    }
+    sum = subgroupAdd(sum);
+
+    const float scale = 1.0f / sqrt(sum / float(pc.n) + pc.eps);
+
+    for (uint i = lane; i < pc.n; i += 32u) {
+        pc.dst.data[base + i] = uint16_t(f16_bits(pc.x.data[base + i] * scale));
+    }
+}

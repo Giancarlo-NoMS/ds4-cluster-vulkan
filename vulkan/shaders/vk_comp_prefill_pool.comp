@@ -1,0 +1,131 @@
+// vk_comp_prefill_pool.comp — compressor prefill softmax pool (Phase 4
+// Group B). For each compressed row c pools the candidates:
+//   ratio 4 (coff 2): 8 candidates — slots 0-3 are the 4 rows of the
+//     first half of block c (kv rows [(c-1)*4, c*4)), or the 4 state
+//     rows [0,4) when replay && c==0 (previous chunk tail, APE already
+//     applied by set_rows); slots 4-7 are the 4 rows of the second half
+//     of block c (kv rows [c*4, (c+1)*4)) with APE at width offset
+//     head_dim;
+//   other ratios (coff 1): the `ratio` rows of block c (kv rows
+//     [c*ratio, (c+1)*ratio)) with APE at offset d; computed in two
+//     passes (max, then weighted sum) to avoid giant per-thread arrays.
+// Each candidate: val = kv, score = sc + ape[(pos0+t)%ratio]. Output:
+// comp[c][d] = sum(val*exp(score-max)) / sum(exp(score-max)), 0 when the
+// denominator is zero. Mirror of CUDA compressor_prefill_pool_kernel.
+//
+// Grid (ceil(head_dim/256), n_comp), 256 threads.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_NV_explicit_typecast : require
+
+layout(buffer_reference, std430) readonly buffer Bf32 { float v[]; };
+layout(buffer_reference, std430) readonly buffer Bf16 { float16_t v[]; };
+layout(buffer_reference, std430) buffer Bf32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    Bf32W comp;      // f32 [n_comp][head_dim]
+    Bf32 kv;         // f32 [..][width]
+    Bf32 sc;
+    Bf32 state_kv;   // f32 [state_rows][width]
+    Bf32 state_score;
+    Bf32 ape32;      // f32 or f16 [ratio][width]
+    Bf16 ape16;
+    uint head_dim;
+    uint ratio;
+    uint pos0;
+    uint n_comp;
+    uint replay;
+    uint ape_type;   // 0 f32, 1 f16
+    uint pad0;
+    uint pad1;
+} pc; /* 7*8 + 8*4 = 88 B */
+
+const float NEG_INF = -1.0e30f;
+const uint MAX_CAND = 128u;   /* ratio-128 layers */
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+float ape_at(uint phase, uint j) {
+    const uint i = phase * ((pc.ratio == 4u ? 2u : 1u) * pc.head_dim) + j;
+    return pc.ape_type != 0u ? float(pc.ape16.v[i]) : pc.ape32.v[i];
+}
+
+void main() {
+    const uint d = gl_GlobalInvocationID.x;
+    const uint c = gl_WorkGroupID.y;
+    if (d >= pc.head_dim || c >= pc.n_comp) return;
+    const uint width = (pc.ratio == 4u ? 2u : 1u) * pc.head_dim;
+
+    if (pc.ratio == 4u) {
+        float vals[8];
+        float scores[8];
+        float max_s = NEG_INF;
+        uint n_cand = 0u;
+
+        if (pc.replay != 0u && c == 0u) {
+            for (uint r = 0u; r < 4u; r++) {
+                vals[n_cand] = pc.state_kv.v[r * width + d];
+                scores[n_cand] = pc.state_score.v[r * width + d];
+                max_s = max(max_s, scores[n_cand]);
+                n_cand++;
+            }
+        } else if (c > 0u) {
+            const uint base = (c - 1u) * 4u;
+            for (uint r = 0u; r < 4u; r++) {
+                const uint t = base + r;
+                vals[n_cand] = pc.kv.v[t * width + d];
+                scores[n_cand] = pc.sc.v[t * width + d] +
+                                 ape_at((pc.pos0 + t) % 4u, d);
+                max_s = max(max_s, scores[n_cand]);
+                n_cand++;
+            }
+        }
+        {
+            const uint base = c * 4u;
+            for (uint r = 0u; r < 4u; r++) {
+                const uint t = base + r;
+                vals[n_cand] = pc.kv.v[t * width + pc.head_dim + d];
+                scores[n_cand] = pc.sc.v[t * width + pc.head_dim + d] +
+                                 ape_at((pc.pos0 + t) % 4u, pc.head_dim + d);
+                max_s = max(max_s, scores[n_cand]);
+                n_cand++;
+            }
+        }
+
+        float den = 0.0f, acc = 0.0f;
+        for (uint i = 0u; i < n_cand; i++) {
+            const float w = exp(scores[i] - max_s);
+            den += w;
+            acc += vals[i] * w;
+        }
+        pc.comp.v[c * pc.head_dim + d] = den != 0.0f ? acc / den : 0.0f;
+        return;
+    }
+
+    /* wide ratios (coff 1): two passes, no per-thread arrays */
+    {
+        const uint base = c * pc.ratio;
+        const uint n = pc.ratio < MAX_CAND ? pc.ratio : MAX_CAND;
+        float max_s = NEG_INF;
+        for (uint r = 0u; r < n; r++) {
+            const uint t = base + r;
+            const float score = pc.sc.v[t * width + d] +
+                                ape_at((pc.pos0 + t) % pc.ratio, d);
+            max_s = max(max_s, score);
+        }
+        float den = 0.0f, acc = 0.0f;
+        for (uint r = 0u; r < n; r++) {
+            const uint t = base + r;
+            const float score = pc.sc.v[t * width + d] +
+                                ape_at((pc.pos0 + t) % pc.ratio, d);
+            const float w = exp(score - max_s);
+            den += w;
+            acc += pc.kv.v[t * width + d] * w;
+        }
+        pc.comp.v[c * pc.head_dim + d] = den != 0.0f ? acc / den : 0.0f;
+    }
+}

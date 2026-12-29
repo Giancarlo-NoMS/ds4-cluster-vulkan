@@ -1,0 +1,169 @@
+// vk_matvec_q8_0.comp — Q8_0 weight-dequant matvec (decode path).
+//
+// Mirrors Metal kernel_mul_mv_q8_0_f32 (metal/dense.metal) exactly:
+//   out[row] = sum_b f16(d_b) * sum_i qs[i] * x[b*32 + i]
+//
+// Geometry (v1, Wave32): one wave (32 lanes) per output row.
+//   lane/4 = block group (8 blocks per wave iteration)
+//   lane%4 = 4-value slice within a block
+// Reduction: single subgroupAdd at the end (no LDS at all — Directive #3).
+// x is loaded as vec4 (128-bit) — 16B aligned by construction.
+//
+// Phase-5 A/B: LOAD_MODE specialization constant (constant_id = 0).
+//   0: qs as scalar int8 loads (the original kernel; 1 B each, 34 B
+//      block stride -> the wavefront's 8 lane-groups touch 8 cache
+//      lines for 64 B used).
+//   1: uvec4 row-window loads: each lane's 8 qs bytes (at block offset
+//      2+8*il) lie in 1-2 aligned 16 B windows anchored to the ROW base
+//      (row base is 16 B aligned when ne00 % 256 == 0 -- the host
+//      wrapper guards this before selecting mode 1). The window index
+//      advances 17 windows per 8-block step (272 B == 17x16), m is
+//      loop-invariant. d stays a scalar u16 (L1 broadcast). Same math,
+//      same accumulation order.
+// The harness q8_0 model data is fully random, so a wrong window reads
+// wrong bytes -- parity catches it.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_NV_explicit_typecast : require
+
+struct block_q8_0 {
+    uint16_t d;      // f16 scale bits (2 bytes)
+    int8_t   qs[32]; // 32 int8 weights
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ8Blocks {
+    block_q8_0 blocks[];
+};
+
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32V4 { uvec4 v[]; };
+layout(buffer_reference, std430) readonly buffer RefF32v4 {
+    vec4 data[];
+};
+
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefQ8Blocks w;   // 8 bytes (VkDeviceAddress)
+    uint64_t w_raw;  // raw address of w (mode-1 window path)
+    RefF32v4    x;   // 8 bytes
+    RefF32Out   dst; // 8 bytes
+    uint ne00;       // in_dim (multiple of 32)
+    uint ne01;       // out_dim
+    uint n_tok;      // batch (v1: 1)
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint LOAD_MODE = 0;
+
+/* Extract the u32 at byte offset o (o <= 17, o+4 <= 21) from the two
+ * aligned 16 B windows w (bytes [0,16)) and wn (bytes [16,32)). */
+uint u32_at(uvec4 w, uvec4 wn, uint o) {
+    const uint c = o >> 2u;
+    const uint s = (o & 3u) << 3u;
+    uint lo, hi;
+    if (c < 3u) { lo = w[c]; hi = w[c + 1u]; }
+    else if (c == 3u) { lo = w[3u]; hi = wn[0u]; }
+    else { lo = wn[0u]; hi = wn[1u]; }
+    return s == 0u ? lo : ((lo >> s) | (hi << (32u - s)));
+}
+
+/* sign-extend a byte to int (qs is int8) */
+int i8_of(uint b) {
+    const uint v = b & 0xffu;
+    return int(v) >= 128 ? int(v) - 256 : int(v);
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint ix = lane / 4u;   // 0..7 block groups
+    const uint il = lane % 4u;   // 0..3 lanes within a group
+    const uint row = gl_WorkGroupID.x;
+    const uint tok = gl_WorkGroupID.y;
+
+    if (row >= pc.ne01 || tok >= pc.n_tok) return;
+
+    const uint nb = pc.ne00 / 32u;
+    const uint row_blocks = row * nb;   // block index base of this row
+    const uint qb = ix;          // first block of this lane's group
+    const uint xrow = tok * pc.ne00;    // element offset of this token's row
+
+    /* Mode-1 window geometry: the chunk's byte offset within the row
+     * (34 B blocks: qs at 2+8*il). m is loop-invariant; the window
+     * index advances 17 per 8-block step. */
+    const uint cm = (2u + 8u * il + 34u * qb) & 15u;
+    const uint cw = (2u + 8u * il + 34u * qb) >> 4u;
+
+    // Metal kernel_mul_mv_q8_0_f32: NW=32 lanes, NQ=8 values per lane;
+    // four lanes (il=0..3) cover one 32-value block: qs[il*8 .. il*8+7].
+    float sumf = 0.0f;
+    for (uint ib = qb; ib < nb; ib += 8u) {
+        const uint e0 = xrow + ib * 32u + il * 8u;   // element offset in x
+        const vec4 yl0 = pc.x.data[e0 / 4u];         // 128-bit loads
+        const vec4 yl1 = pc.x.data[e0 / 4u + 1u];
+
+        int q0, q1, q2, q3, q4, q5, q6, q7;
+        uint d_bits;
+        if (LOAD_MODE == 0u) {
+            const int8_t qs0 = pc.w.blocks[row_blocks + ib].qs[il * 8u + 0u];
+            const int8_t qs1 = pc.w.blocks[row_blocks + ib].qs[il * 8u + 1u];
+            const int8_t qs2 = pc.w.blocks[row_blocks + ib].qs[il * 8u + 2u];
+            const int8_t qs3 = pc.w.blocks[row_blocks + ib].qs[il * 8u + 3u];
+            const int8_t qs4 = pc.w.blocks[row_blocks + ib].qs[il * 8u + 4u];
+            const int8_t qs5 = pc.w.blocks[row_blocks + ib].qs[il * 8u + 5u];
+            const int8_t qs6 = pc.w.blocks[row_blocks + ib].qs[il * 8u + 6u];
+            const int8_t qs7 = pc.w.blocks[row_blocks + ib].qs[il * 8u + 7u];
+            q0 = int(qs0); q1 = int(qs1); q2 = int(qs2); q3 = int(qs3);
+            q4 = int(qs4); q5 = int(qs5); q6 = int(qs6); q7 = int(qs7);
+            d_bits = uint(pc.w.blocks[row_blocks + ib].d);
+        } else {
+            /* uvec4 row-window loads anchored to the row base (16 B
+             * aligned: host guard ne00 % 256 == 0). The chunk bytes are
+             * [cm, cm+8) of window (cw + (ib-qb)*17); cm > 8 straddles
+             * into the next window. */
+            const uint win = (uint)(row_blocks * 34u) +
+                             (cw + ((ib - qb) >> 3u) * 17u) * 16u;
+            const uvec4 w0v = RefU32V4(pc.w_raw + win).v[0];
+            if (cm > 8u) {
+                const uvec4 w1v = RefU32V4(pc.w_raw + win + 16u).v[0];
+                const uint u0 = u32_at(w0v, w1v, cm);
+                const uint u1 = u32_at(w0v, w1v, cm + 4u);
+                q0 = i8_of(u0);       q1 = i8_of(u0 >> 8u);
+                q2 = i8_of(u0 >> 16u); q3 = i8_of(u0 >> 24u);
+                q4 = i8_of(u1);       q5 = i8_of(u1 >> 8u);
+                q6 = i8_of(u1 >> 16u); q7 = i8_of(u1 >> 24u);
+            } else {
+                const uvec4 z = uvec4(0u);
+                const uint u0 = u32_at(w0v, z, cm);
+                const uint u1 = u32_at(w0v, z, cm + 4u);
+                q0 = i8_of(u0);       q1 = i8_of(u0 >> 8u);
+                q2 = i8_of(u0 >> 16u); q3 = i8_of(u0 >> 24u);
+                q4 = i8_of(u1);       q5 = i8_of(u1 >> 8u);
+                q6 = i8_of(u1 >> 16u); q7 = i8_of(u1 >> 24u);
+            }
+            d_bits = uint(RefU16(pc.w_raw +
+                                 (uint64_t)(row_blocks + ib) * 34u).v[0]);
+        }
+
+        float sumq = float(q0) * yl0.x + float(q1) * yl0.y +
+                     float(q2) * yl0.z + float(q3) * yl0.w +
+                     float(q4) * yl1.x + float(q5) * yl1.y +
+                     float(q6) * yl1.z + float(q7) * yl1.w;
+
+        const float d = unpackFloat2x16(d_bits).x;
+        sumf += sumq * d;
+    }
+
+    const float tot = subgroupAdd(sumf);
+    if (lane == 0u) pc.dst.data[tok * pc.ne01 + row] = tot;
+}

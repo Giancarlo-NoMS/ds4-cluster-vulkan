@@ -1,0 +1,156 @@
+// vk_shared_gate_up_q6_k_swiglu_q6w.comp — shared-expert Q6_K gate/up matvec
+// fused with SwiGLU, packed-weight-word geometry.
+//
+// Same fused contract as vk_shared_gate_up_q6_k_swiglu.comp (one workgroup =
+// four output rows, 8-lane clusters, one activation load per element, lane 0
+// stores gate/up/mid).  The Q6_K ql/qh payload is loaded as aligned dwords
+// and the four values of a dword are dequantized into a vec4 FMA, replacing
+// the per-element byte loads of the reference kernel.  The accumulation
+// grouping per lane changes (4-value dot instead of scalar adds), so the
+// result can differ by last-ULP float rounding; the shared-expert check and
+// the fixed-token A/B are the witnesses.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Q6_K is 210 bytes; keep the native stride and build typed views at byte
+// addresses so the odd 2-byte block offsets stay aligned.
+layout(buffer_reference, std430) readonly buffer RefU8 { uint8_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) readonly buffer RefF32 { vec4 data[]; };
+layout(buffer_reference, std430) buffer RefF32Out { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefU32 wg;
+    RefU32 wu;
+    RefF32 x;
+    RefF32Out dst_gate;
+    RefF32Out dst_up;
+    RefF32Out dst_mid;
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    float clamp;
+    uint store_gate_up;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+float f16_bits(uint16_t bits) { return unpackFloat2x16(uint(bits)).x; }
+
+uint q6_load_word(uint64_t addr) {
+    const uint64_t aligned = addr & ~uint64_t(3u);
+    const uint shift = uint((addr & 3ul) * 8ul);
+    const uint lo = RefU32(aligned).v[0];
+    if (shift == 0u)
+        return lo;
+    const uint hi = RefU32(aligned + 4ul).v[0];
+    return (lo >> shift) | (hi << (32u - shift));
+}
+
+uint q6_pack(uint ql_word, uint qh_word, uint qtr) {
+    const uint qlow = qtr < 2u
+        ? ql_word & 0x0f0f0f0fu
+        : (ql_word >> 4u) & 0x0f0f0f0fu;
+    const uint qhigh = ((qh_word >> (qtr * 2u)) & 0x03030303u) << 4u;
+    return qlow | qhigh;
+}
+
+vec4 q6_vec(uint qraw) {
+    return vec4(float(int(qraw & 0xffu)) - 32.0f,
+                float(int((qraw >> 8u) & 0xffu)) - 32.0f,
+                float(int((qraw >> 16u) & 0xffu)) - 32.0f,
+                float(int((qraw >> 24u) & 0xffu)) - 32.0f);
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint cluster = lane >> 3u;
+    const uint group = lane & 7u;
+    const uint row = gl_WorkGroupID.x * 4u + cluster;
+    const uint tok = gl_WorkGroupID.y;
+    const bool row_valid = row < pc.out_dim && tok < pc.n_tok;
+    const uint blocks_per_row = pc.in_dim / 256u;
+    const uint row_base = row * blocks_per_row;
+    const uint x_base = tok * pc.in_dim;
+    float sumg = 0.0f;
+    float sumu = 0.0f;
+
+    const uint h = group >> 2u;
+    const uint qtr = group & 3u;
+    const uint ql_word_base = (h << 4u) + ((qtr & 1u) << 3u);
+    const uint qh_word_base = h << 3u;
+    const uint scale_base = group * 2u;
+    const uint x_group = x_base + h * 128u + qtr * 32u;
+
+    for (uint block = 0u; block < blocks_per_row; block++) {
+        if (row_valid) {
+            const uint wb = row_base + block;
+            const uint64_t wga = uint64_t(pc.wg) + uint64_t(wb) * 210ul;
+            const uint64_t wua = uint64_t(pc.wu) + uint64_t(wb) * 210ul;
+            const float dg = f16_bits(RefU16(wga + 208ul).v[0]);
+            const float du = f16_bits(RefU16(wua + 208ul).v[0]);
+            const int scg0 =
+                int(int8_t(RefU8(wga + 192ul +
+                                 uint64_t(scale_base)).v[0]));
+            const int scg1 =
+                int(int8_t(RefU8(wga + 192ul +
+                                 uint64_t(scale_base + 1u)).v[0]));
+            const int scu0 =
+                int(int8_t(RefU8(wua + 192ul +
+                                 uint64_t(scale_base)).v[0]));
+            const int scu1 =
+                int(int8_t(RefU8(wua + 192ul +
+                                 uint64_t(scale_base + 1u)).v[0]));
+            const uint xb = x_group + block * 256u;
+            float localg = 0.0f;
+            float localu = 0.0f;
+            [[unroll]] for (uint j = 0u; j < 32u; j += 4u) {
+                const uint qlwg = q6_load_word(wga +
+                    uint64_t((ql_word_base + (j >> 2u)) * 4u));
+                const uint qhwg = q6_load_word(wga +
+                    uint64_t(128u + (qh_word_base + (j >> 2u)) * 4u));
+                const uint qlwu = q6_load_word(wua +
+                    uint64_t((ql_word_base + (j >> 2u)) * 4u));
+                const uint qhwu = q6_load_word(wua +
+                    uint64_t(128u + (qh_word_base + (j >> 2u)) * 4u));
+                const vec4 xv = pc.x.data[(xb + j) >> 2u];
+                const float scg = (j < 16u) ? float(scg0) : float(scg1);
+                const float scu = (j < 16u) ? float(scu0) : float(scu1);
+                localg += dot(q6_vec(q6_pack(qlwg, qhwg, qtr)) * scg, xv) *
+                          dg;
+                localu += dot(q6_vec(q6_pack(qlwu, qhwu, qtr)) * scu, xv) *
+                          du;
+            }
+            sumg += localg;
+            sumu += localu;
+        }
+    }
+
+    const float g = subgroupClusteredAdd(sumg, 8u);
+    const float u = subgroupClusteredAdd(sumu, 8u);
+    const uint o = tok * pc.out_dim + row;
+    if (group == 0u && row_valid) {
+        if (pc.store_gate_up != 0u) {
+            pc.dst_gate.data[o] = g;
+            pc.dst_up.data[o] = u;
+        }
+        float gv = g;
+        float uv = u;
+        if (pc.clamp > 1.0e-6f) {
+            gv = min(gv, pc.clamp);
+            uv = clamp(uv, -pc.clamp, pc.clamp);
+        }
+        const float silu = gv / (1.0f + exp(-gv));
+        pc.dst_mid.data[o] = silu * uv;
+    }
+}

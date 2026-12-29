@@ -1,0 +1,129 @@
+// vk_q8_k_quantize_exact.comp — DeepSeek Q8_K activation quantizer with the
+// exact ds4_quantize_row_q8_K() rounding contract.
+//
+// This is a DeepSeek-specific sibling of vk_qwen_q8_k_quantize.comp (which
+// is frozen for Qwen). The two agree everywhere except exact .5 ties: the
+// Qwen shader's `int(roundEven(...))` emits +/-n (truncation-like) on this
+// RADV/ACO build where the CPU lrintf() rounds to even, e.g. -63.5 -> -64
+// on the CPU vs -63 on the GPU. The manual tie handling below implements
+// round-half-to-even with exact float comparisons (v - floor(v) is exact
+// for |v| < 2^23, and the Q8_K range is |v| <= 127), so the produced block
+// is bit-identical to the CPU reference.
+//
+// Layout/contract: one 292-byte block_q8_k per 256-value block, one
+// workgroup per block; dst[(token * block_count) + block]. The CPU scan
+// keeps the lowest index on equal absolute maxima.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float64 : require
+
+struct block_q8_k {
+    float d;
+    int8_t qs[256];
+    int16_t bsums[16];
+};
+
+layout(buffer_reference, std430) readonly buffer RefF32 {
+    float data[];
+};
+layout(buffer_reference, std430) buffer RefQ8K {
+    block_q8_k blocks[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefF32 x;
+    RefQ8K dst;
+    uint in_dim;
+    uint n_tok;
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+shared float s_abs[256];
+shared float s_value[256];
+shared uint s_index[256];
+shared int s_q[256];
+
+/* Round to nearest integer, ties to even (matches lrintf under the default
+ * MXCSR mode). Exact for the Q8_K value range. */
+int round_even_exact(float v) {
+    const float f = floor(v);
+    const float frac = v - f;
+    int q = int(f);
+    if (frac > 0.5f) q += 1;
+    else if (frac == 0.5f && (q & 1) != 0) q += 1;
+    return q;
+}
+
+/* Correctly rounded float division and product (the CPU contract is
+ * fl(fl(-127/max) * value)). RADV/ACO's f32 division can be 1 ULP off,
+ * which flips values sitting exactly on an x.5 tie; the double paths are
+ * correctly rounded and the double product of two f32 values is exact,
+ * so converting back reproduces the CPU's two roundings exactly. */
+float exact_iscale(float max_value) {
+    return float(-127.0lf / double(max_value));
+}
+
+float exact_product(float iscale, float value) {
+    return float(double(iscale) * double(value));
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint block = gl_WorkGroupID.x;
+    const uint token = gl_WorkGroupID.y;
+    const uint block_count = pc.in_dim / 256u;
+    if (block >= block_count || token >= pc.n_tok) return;
+
+    const uint index = token * pc.in_dim + block * 256u + lane;
+    const float value = pc.x.data[index];
+    s_abs[lane] = abs(value);
+    s_value[lane] = value;
+    s_index[lane] = lane;
+    memoryBarrierShared();
+    barrier();
+
+    for (uint stride = 128u; stride != 0u; stride >>= 1u) {
+        if (lane < stride) {
+            const uint other = lane + stride;
+            if (s_abs[other] > s_abs[lane] ||
+                (s_abs[other] == s_abs[lane] &&
+                 s_index[other] < s_index[lane])) {
+                s_abs[lane] = s_abs[other];
+                s_value[lane] = s_value[other];
+                s_index[lane] = s_index[other];
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+
+    const float max_value = s_value[0];
+    const float amax = s_abs[0];
+    const uint dst_block = token * block_count + block;
+    if (lane == 0u) {
+        /* The engine build uses -ffast-math, so ds4_quantize_row_q8_K()'s
+         * 1.0f/iscale folds to -max/127; mirror the folded result. */
+        pc.dst.blocks[dst_block].d = amax == 0.0f ? 0.0f : -max_value / 127.0f;
+    }
+
+    int q = 0;
+    if (amax != 0.0f) {
+        q = round_even_exact(exact_product(exact_iscale(max_value), value));
+        q = clamp(q, -128, 127);
+    }
+    s_q[lane] = q;
+    pc.dst.blocks[dst_block].qs[lane] = int8_t(q);
+    memoryBarrierShared();
+    barrier();
+
+    if (lane < 16u) {
+        int sum = 0;
+        for (uint i = 0u; i < 16u; i++)
+            sum += s_q[lane * 16u + i];
+        pc.dst.blocks[dst_block].bsums[lane] = int16_t(sum);
+    }
+}

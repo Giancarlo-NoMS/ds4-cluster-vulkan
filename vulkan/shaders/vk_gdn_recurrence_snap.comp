@@ -1,0 +1,72 @@
+// vk_gdn_recurrence_snap.comp — P2 direct-prefix recurrence.
+//
+// Same column-shard recurrence as vk_gdn_recurrence_decode.comp (both include
+// vk_gdn_recurrence_common.glsl, so the per-token arithmetic is shared and
+// unchanged).  The difference is the state contract: the input state is read
+// once at the start, the final state is written to `state_out` (which may be a
+// different tensor than the input), and after each token but the last the
+// register-resident shard is stored to snaps[token] so every prefix B_1..B_M
+// is materialized directly by the recurrence.  No state copy is needed
+// afterwards.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_GOOGLE_include_directive : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float data[]; };
+layout(buffer_reference, std430) buffer RefF32W { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 q;
+    RefF32 k;
+    RefF32 v;
+    RefF32 decay;
+    RefF32 beta;
+    RefF32 state;       /* B_0 input, read by gdn_shard_load_state */
+    RefF32W core;
+    RefF32 qk_dot;
+    uint qk_heads;
+    uint value_heads;
+    uint key_dim;
+    uint value_dim;
+    uint n_tokens;
+    float eps;
+    RefF32W state_out;  /* B_M final state */
+    RefF32W snaps[4];   /* B_1..B_{M-1}, one per consumed token */
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+/* MTP direct banks keep the replicated full-head contract (the push-constant
+ * budget is exactly DS4_VK_MAX_PUSH); the host refuses the dense split on
+ * this path. */
+#define DS4_GDN_NO_HEAD_WINDOW 1
+#include "vk_gdn_recurrence_common.glsl"
+
+void snap_store_shard(const float s_shard[DS4_GDN_ROWS_PER_LANE],
+                      RefF32W dst) {
+    const uint head = gl_WorkGroupID.x % pc.value_heads;
+    const uint col = gl_WorkGroupID.x / pc.value_heads;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint state_base = head * pc.key_dim * pc.value_dim;
+    const uint row_base = col * pc.key_dim;
+    const uint state_elems = pc.key_dim * pc.value_dim;
+    for (uint r = 0u; r < DS4_GDN_ROWS_PER_LANE; r++) {
+        const uint idx = row_base + r * 32u + lane;
+        if (idx < state_elems)
+            dst.data[state_base + idx] = s_shard[r];
+    }
+}
+
+void main() {
+    float s_shard[DS4_GDN_ROWS_PER_LANE];
+    gdn_shard_load_state(s_shard);
+    for (uint token = 0u; token < pc.n_tokens; ++token) {
+        gdn_shard_token(token, s_shard);
+        if (token + 1u < pc.n_tokens)
+            snap_store_shard(s_shard, pc.snaps[token]);
+    }
+    snap_store_shard(s_shard, pc.state_out);
+}

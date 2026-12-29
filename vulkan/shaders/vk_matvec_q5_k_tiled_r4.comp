@@ -1,0 +1,145 @@
+// vk_matvec_q5_k_tiled_r4.comp — four-row token-tiled Q5_K matvec for F32
+// activations.  One wave computes four output rows for up to 16 tokens.
+//
+// Compared with vk_matvec_q5_k_tiled.comp (two rows x 32 tokens) each
+// activation vec4 is reused across four output rows, so the redundant L2
+// activation traffic is halved; the weight decode cost per output element is
+// unchanged.  The per-lane K assignment and the per-output accumulation
+// order (block order, eight element groups) are identical to the two-row
+// kernel, so the output is bit-identical.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+struct block_q5_k {
+    uint16_t d;
+    uint16_t dmin;
+    uint8_t scales[12];
+    uint8_t qh[32];
+    uint8_t qs[128];
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ5K {
+    block_q5_k blocks[];
+};
+layout(buffer_reference, std430) readonly buffer RefF32 {
+    vec4 data[];
+};
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefQ5K w;
+    RefF32 x;
+    RefF32Out dst;
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+const uint ROWS = 4u;
+const uint TOKENS = 16u;
+
+float f16_bits(uint16_t bits) {
+    return unpackFloat2x16(uint(bits)).x;
+}
+
+void decode_row(block_q5_k b, uint lane_group, uint lane_part,
+                uint ql_base, uint q_shift, uint hmask, out float w[8]) {
+    uint sc;
+    uint mn;
+    if (lane_group < 4u) {
+        sc = uint(b.scales[lane_group] & 63u);
+        mn = uint(b.scales[lane_group + 4u] & 63u);
+    } else {
+        sc = uint(b.scales[lane_group + 4u] & 15u) |
+             (uint(b.scales[lane_group - 4u] >> 6u) << 4u);
+        mn = uint(b.scales[lane_group + 4u] >> 4u) |
+             (uint(b.scales[lane_group] >> 6u) << 4u);
+    }
+    const float d = f16_bits(b.d) * float(sc);
+    const float minv = f16_bits(b.dmin) * float(mn);
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        const uint q4 = (uint(b.qs[ql_base + j]) >> q_shift) & 15u;
+        const uint q5 = q4 +
+            ((uint(b.qh[lane_part * 8u + j]) & hmask) != 0u ? 16u : 0u);
+        w[j] = d * float(q5) - minv;
+    }
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row0 = gl_WorkGroupID.x * ROWS;
+    const uint tile = gl_WorkGroupID.y;
+    const uint t0 = tile * TOKENS;
+    if (row0 >= pc.out_dim || t0 >= pc.n_tok) return;
+    const uint n_tok = min(pc.n_tok - t0, TOKENS);
+
+    const uint lane_group = lane / 4u;
+    const uint lane_part = lane % 4u;
+    const uint blocks_per_row = pc.in_dim / 256u;
+    const uint x_group_base = lane_group * 32u + lane_part * 8u;
+    const uint ql_base = (lane_group >> 1u) * 32u + lane_part * 8u;
+    const uint q_shift = (lane_group & 1u) * 4u;
+    const uint hmask = 1u << lane_group;
+
+    float acc[64];
+    [[unroll]] for (uint i = 0u; i < 64u; i++) acc[i] = 0.0f;
+
+    for (uint block = 0u; block < blocks_per_row; block++) {
+        float w[4][8];
+        [[unroll]] for (uint r = 0u; r < ROWS; r++) {
+            const uint row = row0 + r;
+            if (row < pc.out_dim) {
+                const block_q5_k b =
+                    pc.w.blocks[row * blocks_per_row + block];
+                decode_row(b, lane_group, lane_part, ql_base, q_shift,
+                           hmask, w[r]);
+            } else {
+                [[unroll]] for (uint j = 0u; j < 8u; j++) w[r][j] = 0.0f;
+            }
+        }
+
+        [[unroll]] for (uint t = 0u; t < TOKENS; t++) {
+            if (t < n_tok) {
+                const uint e =
+                    (t0 + t) * pc.in_dim + block * 256u + x_group_base;
+                const vec4 x0 = pc.x.data[e / 4u];
+                const vec4 x1 = pc.x.data[e / 4u + 1u];
+                [[unroll]] for (uint r = 0u; r < ROWS; r++) {
+                    float a = acc[r * TOKENS + t];
+                    a += w[r][0] * x0.x;
+                    a += w[r][1] * x0.y;
+                    a += w[r][2] * x0.z;
+                    a += w[r][3] * x0.w;
+                    a += w[r][4] * x1.x;
+                    a += w[r][5] * x1.y;
+                    a += w[r][6] * x1.z;
+                    a += w[r][7] * x1.w;
+                    acc[r * TOKENS + t] = a;
+                }
+            }
+        }
+    }
+
+    [[unroll]] for (uint t = 0u; t < TOKENS; t++) {
+        if (t < n_tok) {
+            [[unroll]] for (uint r = 0u; r < ROWS; r++) {
+                const float s = subgroupAdd(acc[r * TOKENS + t]);
+                const uint row = row0 + r;
+                if (lane == 0u && row < pc.out_dim)
+                    pc.dst.data[(t0 + t) * pc.out_dim + row] = s;
+            }
+        }
+    }
+}

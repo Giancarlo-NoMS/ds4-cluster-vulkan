@@ -1,0 +1,126 @@
+// vk_shared_gate_up_swiglu.comp — shared-expert Q8_0 gate/up matvec +
+// SwiGLU, mirror of Metal kernel_dsv4_shared_gate_up_swiglu_q8_0 (same
+// block math as kernel_mul_mv_q8_0_f32; one wave per output row, gate and
+// up computed together):
+//   gate[r] = sum_b f16(d_b) * sum_i qs[i] * x[b*32+i]   (gate weights)
+//   up[r]    = same over the up weights
+//   mid[r]   = silu(clamp(gate[r])) * clamp(up[r])
+// store_gate_up selects whether gate/up rows are written (the mid-only
+// variant skips them, like kernel_dsv4_shared_mid_swiglu_q8_0).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+struct block_q8_0 {
+    uint16_t d;      // f16 scale bits (2 bytes)
+    int8_t   qs[32]; // 32 int8 weights
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ8Blocks {
+    block_q8_0 blocks[];
+};
+
+layout(buffer_reference, std430) readonly buffer RefF32v4 {
+    vec4 data[];
+};
+
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefQ8Blocks wg;   // gate weights
+    RefQ8Blocks wu;   // up weights
+    RefF32v4    x;    // activations
+    RefF32Out   dst_gate;
+    RefF32Out   dst_up;
+    RefF32Out   dst_mid;
+    uint ne00;        // in_dim (multiple of 32)
+    uint ne01;        // out_dim
+    uint n_tok;       // batch
+    float clamp;
+    uint store_gate_up;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint ix = lane / 4u;   /* 0..7 block groups */
+    const uint il = lane % 4u;   /* 0..3 lanes within a group */
+    const uint row = gl_WorkGroupID.x;
+    const uint tok = gl_WorkGroupID.y;
+
+    if (row >= pc.ne01 || tok >= pc.n_tok) return;
+
+    const uint nb = pc.ne00 / 32u;
+    const uint row_blocks = row * nb;
+    const uint qb = ix;
+    const uint xrow = tok * pc.ne00;
+
+    float sumg = 0.0f;
+    float sumu = 0.0f;
+    for (uint ib = qb; ib < nb; ib += 8u) {
+        const uint e0 = xrow + ib * 32u + il * 8u;
+        const vec4 yl0 = pc.x.data[e0 / 4u];
+        const vec4 yl1 = pc.x.data[e0 / 4u + 1u];
+
+        const uint b = row_blocks + ib;
+        const uint qo = il * 8u;
+        const int8_t q0 = pc.wg.blocks[b].qs[qo + 0u];
+        const int8_t q1 = pc.wg.blocks[b].qs[qo + 1u];
+        const int8_t q2 = pc.wg.blocks[b].qs[qo + 2u];
+        const int8_t q3 = pc.wg.blocks[b].qs[qo + 3u];
+        const int8_t q4 = pc.wg.blocks[b].qs[qo + 4u];
+        const int8_t q5 = pc.wg.blocks[b].qs[qo + 5u];
+        const int8_t q6 = pc.wg.blocks[b].qs[qo + 6u];
+        const int8_t q7 = pc.wg.blocks[b].qs[qo + 7u];
+
+        const float sumqg = float(q0) * yl0.x + float(q1) * yl0.y +
+                            float(q2) * yl0.z + float(q3) * yl0.w +
+                            float(q4) * yl1.x + float(q5) * yl1.y +
+                            float(q6) * yl1.z + float(q7) * yl1.w;
+
+        const int8_t u0 = pc.wu.blocks[b].qs[qo + 0u];
+        const int8_t u1 = pc.wu.blocks[b].qs[qo + 1u];
+        const int8_t u2 = pc.wu.blocks[b].qs[qo + 2u];
+        const int8_t u3 = pc.wu.blocks[b].qs[qo + 3u];
+        const int8_t u4 = pc.wu.blocks[b].qs[qo + 4u];
+        const int8_t u5 = pc.wu.blocks[b].qs[qo + 5u];
+        const int8_t u6 = pc.wu.blocks[b].qs[qo + 6u];
+        const int8_t u7 = pc.wu.blocks[b].qs[qo + 7u];
+
+        const float sumqu = float(u0) * yl0.x + float(u1) * yl0.y +
+                            float(u2) * yl0.z + float(u3) * yl0.w +
+                            float(u4) * yl1.x + float(u5) * yl1.y +
+                            float(u6) * yl1.z + float(u7) * yl1.w;
+
+        const float d = unpackFloat2x16(uint(pc.wg.blocks[b].d)).x;
+        const float du = unpackFloat2x16(uint(pc.wu.blocks[b].d)).x;
+        sumg += sumqg * d;
+        sumu += sumqu * du;
+    }
+
+    const float g = subgroupAdd(sumg);
+    const float u = subgroupAdd(sumu);
+    const uint o = tok * pc.ne01 + row;
+    if (lane == 0u) {
+        if (pc.store_gate_up != 0u) {
+            pc.dst_gate.data[o] = g;
+            pc.dst_up.data[o] = u;
+        }
+        float gv = g;
+        float uv = u;
+        if (pc.clamp > 1.0e-6f) {
+            gv = min(gv, pc.clamp);
+            uv = clamp(uv, -pc.clamp, pc.clamp);
+        }
+        const float silu = gv / (1.0f + exp(-gv));
+        pc.dst_mid.data[o] = silu * uv;
+    }
+}

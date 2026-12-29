@@ -1,0 +1,155 @@
+// vk_matvec_q5_k_tiled.comp — token-tiled Q5_K matvec for F32 activations.
+// One wave computes two output rows for up to 32 tokens. Weight blocks are
+// decoded once and reused across the token tile, while each output keeps the
+// same per-lane accumulation order as vk_matvec_q5_k.comp.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+struct block_q5_k {
+    uint16_t d;
+    uint16_t dmin;
+    uint8_t scales[12];
+    uint8_t qh[32];
+    uint8_t qs[128];
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ5K {
+    block_q5_k blocks[];
+};
+layout(buffer_reference, std430) readonly buffer RefF32 {
+    vec4 data[];
+};
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefQ5K w;
+    RefF32 x;
+    RefF32Out dst;
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+float f16_bits(uint16_t bits) {
+    return unpackFloat2x16(uint(bits)).x;
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row0 = gl_WorkGroupID.x * 2u;
+    const uint row1 = row0 + 1u;
+    const uint tile = gl_WorkGroupID.y;
+    const uint t0 = tile * 32u;
+    if (row0 >= pc.out_dim || t0 >= pc.n_tok) return;
+    const bool has_row1 = row1 < pc.out_dim;
+    const uint n_tok = min(pc.n_tok - t0, 32u);
+
+    const uint lane_group = lane / 4u;
+    const uint lane_part = lane % 4u;
+    const uint blocks_per_row = pc.in_dim / 256u;
+    const uint x_group_base = lane_group * 32u + lane_part * 8u;
+
+    float acc[64];
+    for (uint t = 0u; t < 64u; t++) acc[t] = 0.0f;
+
+    for (uint block = 0u; block < blocks_per_row; block++) {
+        const block_q5_k b0 = pc.w.blocks[row0 * blocks_per_row + block];
+        block_q5_k b1;
+        if (has_row1)
+            b1 = pc.w.blocks[row1 * blocks_per_row + block];
+
+        uint sc0;
+        uint mn0;
+        if (lane_group < 4u) {
+            sc0 = uint(b0.scales[lane_group] & 63u);
+            mn0 = uint(b0.scales[lane_group + 4u] & 63u);
+        } else {
+            sc0 = uint(b0.scales[lane_group + 4u] & 15u) |
+                  (uint(b0.scales[lane_group - 4u] >> 6u) << 4u);
+            mn0 = uint(b0.scales[lane_group + 4u] >> 4u) |
+                  (uint(b0.scales[lane_group] >> 6u) << 4u);
+        }
+        const float d0 = f16_bits(b0.d) * float(sc0);
+        const float min0 = f16_bits(b0.dmin) * float(mn0);
+        const uint ql_base = (lane_group >> 1u) * 32u + lane_part * 8u;
+        const uint q_shift = (lane_group & 1u) * 4u;
+        const uint hmask = 1u << lane_group;
+        float w0[8];
+        for (uint j = 0u; j < 8u; j++) {
+            const uint q4 = (uint(b0.qs[ql_base + j]) >> q_shift) & 15u;
+            const uint q5 = q4 + ((uint(b0.qh[lane_part * 8u + j]) & hmask) != 0u ? 16u : 0u);
+            w0[j] = d0 * float(q5) - min0;
+        }
+
+        float w1[8];
+        if (has_row1) {
+            uint sc1;
+            uint mn1;
+            if (lane_group < 4u) {
+                sc1 = uint(b1.scales[lane_group] & 63u);
+                mn1 = uint(b1.scales[lane_group + 4u] & 63u);
+            } else {
+                sc1 = uint(b1.scales[lane_group + 4u] & 15u) |
+                      (uint(b1.scales[lane_group - 4u] >> 6u) << 4u);
+                mn1 = uint(b1.scales[lane_group + 4u] >> 4u) |
+                      (uint(b1.scales[lane_group] >> 6u) << 4u);
+            }
+            const float d1 = f16_bits(b1.d) * float(sc1);
+            const float min1 = f16_bits(b1.dmin) * float(mn1);
+            for (uint j = 0u; j < 8u; j++) {
+                const uint q4 = (uint(b1.qs[ql_base + j]) >> q_shift) & 15u;
+                const uint q5 = q4 + ((uint(b1.qh[lane_part * 8u + j]) & hmask) != 0u ? 16u : 0u);
+                w1[j] = d1 * float(q5) - min1;
+            }
+        }
+
+        for (uint t = 0u; t < n_tok; t++) {
+            const uint e = (t0 + t) * pc.in_dim + block * 256u + x_group_base;
+            const vec4 x0 = pc.x.data[e / 4u];
+            const vec4 x1 = pc.x.data[e / 4u + 1u];
+            /* Keep the per-lane accumulation order identical to the
+             * row/token baseline.  The grouped expression above permits a
+             * different reassociation/FMA schedule; its tiny ULP delta is
+             * amplified by Qwen's recurrent layers. */
+            acc[t] += w0[0] * x0.x;
+            acc[t] += w0[1] * x0.y;
+            acc[t] += w0[2] * x0.z;
+            acc[t] += w0[3] * x0.w;
+            acc[t] += w0[4] * x1.x;
+            acc[t] += w0[5] * x1.y;
+            acc[t] += w0[6] * x1.z;
+            acc[t] += w0[7] * x1.w;
+            if (has_row1) {
+                acc[32u + t] += w1[0] * x0.x;
+                acc[32u + t] += w1[1] * x0.y;
+                acc[32u + t] += w1[2] * x0.z;
+                acc[32u + t] += w1[3] * x0.w;
+                acc[32u + t] += w1[4] * x1.x;
+                acc[32u + t] += w1[5] * x1.y;
+                acc[32u + t] += w1[6] * x1.z;
+                acc[32u + t] += w1[7] * x1.w;
+            }
+        }
+    }
+
+    for (uint t = 0u; t < n_tok; t++) {
+        const float s0 = subgroupAdd(acc[t]);
+        if (lane == 0u) pc.dst.data[(t0 + t) * pc.out_dim + row0] = s0;
+        if (has_row1) {
+            const float s1 = subgroupAdd(acc[32u + t]);
+            if (lane == 0u) pc.dst.data[(t0 + t) * pc.out_dim + row1] = s1;
+        }
+    }
+}

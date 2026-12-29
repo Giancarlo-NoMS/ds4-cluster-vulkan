@@ -1,0 +1,121 @@
+// Qwen4Exp IQ4_NL down + weighted expert reduction for Wave32.
+// One workgroup owns four output rows for one token and walks all selected
+// slots. Mid activations are staged once per slot/block and the weighted sum
+// is accumulated in registers, eliminating partials and a reduction dispatch.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+struct block_iq4_nl { uint16_t d; uint8_t qs[16]; };
+struct block_q8_0 { uint16_t d; int8_t qs[32]; };
+
+layout(buffer_reference, std430) readonly buffer RefIQ4NL { block_iq4_nl blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefQ8_0 { block_q8_0 blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32Out { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefIQ4NL w;
+    RefQ8_0 x;
+    RefU32 selected;
+    RefF32 weights;
+    RefF32Out dst;
+    uint64_t expert_stride_blocks;
+    uint down_row_bytes;
+    uint in_dim;
+    uint out_dim;
+    uint n_slots;
+    uint n_tokens;
+    uint n_total_experts;
+    RefU64 down_bases;
+    uint use_expert_bases;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+const int kvalues_iq4nl[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113);
+
+shared int sx_q[32];
+shared uint sx_d;
+shared uint s_expert;
+shared uint sw_qs[4][16];
+shared uint sw_d[4];
+
+float f16_bits(uint16_t bits) { return unpackFloat2x16(uint(bits)).x; }
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint cluster = lane >> 3u;
+    const uint sublane = lane & 7u;
+    const uint row = gl_WorkGroupID.x * 4u + cluster;
+    const uint token = gl_WorkGroupID.y;
+    const bool row_valid = row < pc.out_dim && token < pc.n_tokens;
+    const uint blocks_per_row = pc.in_dim / 32u;
+    float accum = 0.0f;
+
+    for (uint slot = 0u; slot < pc.n_slots; slot++) {
+        const uint flat_id = token * pc.n_slots + slot;
+        if (lane == 0u)
+            s_expert = pc.selected.v[flat_id];
+        barrier();
+        const uint expert = s_expert;
+        const bool expert_valid = expert < pc.n_total_experts;
+        const float route_weight = expert_valid ? pc.weights.v[flat_id] : 0.0f;
+
+        for (uint block = 0u; block < blocks_per_row; block++) {
+            if (lane == 0u)
+                sx_d = uint(pc.x.blocks[flat_id * blocks_per_row + block].d);
+            sx_q[lane] = int(pc.x.blocks[flat_id * blocks_per_row + block].qs[lane]);
+
+            if (row_valid && expert_valid) {
+                const uint row_block = row * blocks_per_row + block;
+                block_iq4_nl wb;
+                if (pc.use_expert_bases != 0u) {
+                    wb = RefIQ4NL(pc.down_bases.v[expert] +
+                        uint64_t(row_block) * 18u).blocks[0];
+                } else {
+                    wb = pc.w.blocks[expert * uint(pc.expert_stride_blocks) +
+                                      row_block];
+                }
+                if (sublane == 0u)
+                    sw_d[cluster] = uint(wb.d);
+                sw_qs[cluster][sublane * 2u + 0u] = uint(wb.qs[sublane * 2u + 0u]);
+                sw_qs[cluster][sublane * 2u + 1u] = uint(wb.qs[sublane * 2u + 1u]);
+            }
+            barrier();
+
+            if (row_valid && expert_valid) {
+                uint qpack = 0u;
+                uint xbits = 0u;
+                for (uint k = 0u; k < 4u; k++) {
+                    const uint value = sublane * 4u + k;
+                    const uint qpacked = sw_qs[cluster][value & 15u];
+                    const uint qindex = value < 16u ? qpacked & 15u : qpacked >> 4u;
+                    qpack |= (uint(kvalues_iq4nl[qindex]) & 255u) << (8u * k);
+                    xbits |= (uint(sx_q[value]) & 255u) << (8u * k);
+                }
+                const int dot = dotPacked4x8EXT(int(qpack), int(xbits));
+                const int block_sum = subgroupClusteredAdd(dot, 8u);
+                if (sublane == 0u)
+                    accum += route_weight * f16_bits(uint16_t(sw_d[cluster])) *
+                             f16_bits(uint16_t(sx_d)) * float(block_sum);
+            }
+            barrier();
+        }
+    }
+
+    if (row_valid && sublane == 0u)
+        pc.dst.data[token * pc.out_dim + row] = accum;
+}

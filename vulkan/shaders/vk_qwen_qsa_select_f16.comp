@@ -1,0 +1,73 @@
+// vk_qwen_qsa_select_f16.comp — Qwen4Exp QSA selection from packed F16/BF16 keys.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32  q;
+    RefU32  keys;    // packed F16 [n_kv][128], two values per uint
+    RefF32W scores;
+    uint n_kv;
+    uint n_head;
+    uint key_dim;
+    uint ratio;
+    uint packed_type; // 1 = IEEE-F16, 2 = BF16
+} pc;
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+shared float pooled[128];
+shared float head_score[4];
+
+float load_packed(uint index) {
+    const uint word = pc.keys.v[index >> 1u];
+    if (pc.packed_type == 2u)
+        return uintBitsToFloat((word >> ((index & 1u) * 16u)) << 16u);
+    const vec2 pair = unpackHalf2x16(word);
+    return (index & 1u) == 0u ? pair.x : pair.y;
+}
+
+void main() {
+    const uint block = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sg = gl_SubgroupID;
+    const uint block_first = block * pc.ratio;
+    if (block_first >= pc.n_kv || pc.key_dim != 128u || pc.n_head != 4u ||
+        pc.ratio == 0u) return;
+
+    const uint block_count = min(pc.ratio, pc.n_kv - block_first);
+    float sum = 0.0f;
+    for (uint j = 0u; j < 4u; j++) {
+        if (j < block_count)
+            sum += load_packed((block_first + j) * pc.key_dim + tid);
+    }
+    pooled[tid] = sum / float(block_count);
+    barrier();
+
+    if (sg < pc.n_head) {
+        const uint qbase = sg * pc.key_dim;
+        const uint d0 = lane * 4u;
+        float dot = 0.0f;
+        for (uint d = 0u; d < 4u; d++)
+            dot += pc.q.v[qbase + d0 + d] * pooled[d0 + d];
+        dot = subgroupAdd(dot);
+        if (lane == 0u) head_score[sg] = max(dot, 0.0f);
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float score = 0.0f;
+        for (uint head = 0u; head < pc.n_head; head++)
+            score += head_score[head];
+        for (uint j = 0u; j < 4u; j++) {
+            if (j < block_count)
+                pc.scores.v[block_first + j] = score;
+        }
+    }
+}

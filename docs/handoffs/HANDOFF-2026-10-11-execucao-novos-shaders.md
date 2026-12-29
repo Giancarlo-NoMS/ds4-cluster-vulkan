@@ -1,0 +1,13 @@
+# Handoff — execução dos novos shaders — 2026-10-11
+
+O audit readonly virou implementação e validação: os três caminhos que ganharam nas microbenchmarks estão ativos automaticamente para as shapes medidas. Consulte o [audit consolidado](../audits/AUDIT-2026-10-11-novos-shaders-proximas-otimizacoes-readonly.md) e o [resumo dos runs](../audits/artifacts/shader-next-readonly-20261011/tp-e2e-summary.json).
+
+Qwen T4 lazy Q8 seleciona pair em M≥64 e down em M≥83 na forma 2560→640→2560 com 10 slots. `output_a` seleciona groups8 em `grid.z` para group_dim4096/rank1024 em M64 e M≥256; M128 preserva o loop. QSA K-slice seleciona RR4/TR12 na forma compacta 6144→2560/janela3072 em M17/M83. Os rollback envs servem só para diagnóstico. A seleção é default.
+
+Build Vulkan incremental e testes locais passaram. Wrappers: Qwen 121 checks/0 falhas, `output_a` 226/0, K-slice bit-exato nas duas janelas. No E2E parcial 8700G/8500G, os quatro pares de performance Qwen tiveram mediana 20,985→23,145 t/s (+10,29%), e DeepSeek 33,725→33,825 t/s (+0,30%). Todos os 16 labels de performance passaram; logs dos dois ranks confirmam os dispatches candidatos. Qwen teve dumps de logits idênticos. DeepSeek manteve 32/32 tokens e ficou dentro do contrato de top-8/drift.
+
+**Limite de qualificação:** duas capturas do baseline DeepSeek OFF falharam com dois erros amdgpu `Not enough memory for command submission` no líder cada, mesmo após uma repetição com o sistema drenado. Pico GTT 80,562 GiB e MemAvailable mínima de 7.991/8.039 MiB; zero ring resets e zero erros no worker. O contador amdgpu acumulado terminou em 7, vindo de 3 antes desta bateria. Nenhum braço ON teve fault. Os dumps baseline foram gravados e coincidem com um controle OFF limpo, mas esses labels não contam como limpos e a campanha não é globalmente zero-fault. O guard desktop 82/5000 não evitou o problema nessa faixa; revisar esse envelope antes de novas baterias longas.
+
+Artefatos da fila principal: `docs/audits/artifacts/shader-next-readonly-20261011/state-tp-e2e-partial-final-20261011/` e `tp-e2e-partial-8700g-8500g-20261011/`. A repetição está em `state-deepseek-dump-off-retry-20261011/` e `tp-e2e-retry-8700g-8500g-20261011/`. Binário SHA256 `722d271bd1df5b759799d5271d789291391fb4827149e42c94944bc07a4744f4`; worker recebeu cópia temporária de teste e manteve o executável ativo e o backup intactos.
+
+O alvo final segue 8700G/8700G, split 50/50. Repetir as medições no par homogêneo depois da troca do worker, preservando o guard/fault gate e investigando o limite observado. Não extrapolar o 8500G para balanceamento. `scripts/pi-resume.sh` ao final confirmou nenhuma run ativa, GTT 0,26 GiB, MemAvailable 88,8 GiB, Xorg vivo e contador amdgpu 7. Nenhum commit.

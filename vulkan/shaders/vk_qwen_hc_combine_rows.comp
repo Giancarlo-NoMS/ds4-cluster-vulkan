@@ -1,0 +1,31 @@
+// Qwen4Exp HC residual combine, token-major.
+#version 460
+#extension GL_EXT_buffer_reference : require
+layout(buffer_reference, std430) readonly buffer RefF32 { float data[]; };
+layout(buffer_reference, std430) buffer RefF32W { float data[]; };
+layout(push_constant, std430) uniform PC {
+    RefF32 residual;
+    RefF32 block;
+    RefF32 inject;
+    RefF32W dst;
+    uint n_embd;
+    uint n_hc;
+    uint n_tokens;
+    uint pad;
+} pc;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint token = gl_WorkGroupID.y;
+    const uint index = gl_GlobalInvocationID.x;
+    const uint total = pc.n_embd * pc.n_hc;
+    if (token >= pc.n_tokens || index >= total) return;
+    const uint stream = index / pc.n_embd;
+    const uint d = index - stream * pc.n_embd;
+    const uint hc_index = (token * pc.n_hc + stream) * pc.n_embd + d;
+    const float scale = 2.0f /
+        (1.0f + exp(-pc.inject.data[token * pc.n_hc + stream] /
+                    float(pc.n_hc)));
+    pc.dst.data[hc_index] = pc.residual.data[hc_index] +
+                            pc.block.data[token * pc.n_embd + d] * scale;
+}

@@ -1,0 +1,139 @@
+// vk_matvec_iq4_nl_f32_selected_native_rows4.comp — IQ4_NL selected
+// down-projection with the native-style Wave64 row layout (bench/experimental).
+//
+// One wave (64 lanes) computes four output rows for one selected expert slot.
+// Each lane holds four row accumulators and processes eight K values per
+// iteration, so every F32 activation value is reused by the four rows; the
+// 16-value IQ4 codebook is staged in LDS.  The GGUF nibble pairing is
+// explicit: in a 32-value block, value v (v < 16) is the low nibble of qs[v]
+// and value v+16 is the high nibble of qs[v].
+//
+// Numerics: F32 activation + codebook FMA (no Q8_0/int-dot), like the native
+// llama.cpp mul_mat_vec path.  Not bit-identical to the production path.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+struct block_iq4_nl { uint16_t d; uint8_t qs[16]; };
+
+layout(buffer_reference, std430) readonly buffer RefIQ4NL { block_iq4_nl blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefF32X4 { vec4 v[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) buffer RefF32Out { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefIQ4NL w;
+    RefF32X4 x;
+    RefU32 selected;
+    RefF32Out dst;
+    uint64_t expert_stride_blocks;
+    uint in_dim;
+    uint out_dim;
+    uint n_slots;
+    uint n_tokens;
+    uint n_total_experts;
+    RefU64 expert_bases;
+    uint use_expert_bases;
+    uint pad;
+} pc;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const int kvalues_iq4nl[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113);
+
+float f16_bits(uint16_t bits) {
+    return unpackFloat2x16(uint(bits)).x;
+}
+
+shared int skv[16];
+
+uint64_t iq4_block_addr(uint expert, uint row, uint block,
+                        uint blocks_per_row) {
+    if (pc.use_expert_bases != 0u)
+        return pc.expert_bases.v[expert] +
+               uint64_t(row * blocks_per_row + block) * 18u;
+    return uint64_t(pc.w) +
+           (uint64_t(expert) * pc.expert_stride_blocks +
+            uint64_t(row) * blocks_per_row + block) * 18u;
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    if (lane < 16u) skv[lane] = kvalues_iq4nl[lane];
+    barrier();
+
+    const uint row0 = gl_WorkGroupID.x * 4u;
+    const uint flat_id = gl_WorkGroupID.y;
+    if (flat_id >= pc.n_tokens * pc.n_slots) return;
+    const uint expert = pc.selected.v[flat_id];
+    if (expert >= pc.n_total_experts || row0 >= pc.out_dim) return;
+
+    const uint blocks_per_row = pc.in_dim / 32u;
+    const uint act_base = flat_id * pc.in_dim;
+    const uint n_iters = (pc.in_dim + 511u) / 512u;
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+    for (uint it = 0u; it < n_iters; it++) {
+        const uint k = it * 512u + lane * 8u;
+        if (k >= pc.in_dim) break;
+        const uint blk = k / 32u;
+        const uint b0 = k % 16u;
+        const bool high = (k % 32u) >= 16u;
+        const vec4 x0 = pc.x.v[(act_base + k) / 4u];
+        const vec4 x1 = pc.x.v[(act_base + k) / 4u + 1u];
+        float xs[8];
+        xs[0] = x0.x; xs[1] = x0.y; xs[2] = x0.z; xs[3] = x0.w;
+        xs[4] = x1.x; xs[5] = x1.y; xs[6] = x1.z; xs[7] = x1.w;
+
+        [[unroll]] for (uint r = 0u; r < 4u; r++) {
+            const uint row = row0 + r;
+            if (row < pc.out_dim) {
+                const uint64_t ba = iq4_block_addr(expert, row, blk,
+                                                   blocks_per_row);
+                const float d = f16_bits(RefU16(ba).v[0]);
+                const uint uoff = b0 / 2u;
+                const uint w0 = uint(RefU16(ba + 2u).v[uoff]);
+                const uint w1 = uint(RefU16(ba + 2u).v[uoff + 1u]);
+                const uint w2 = uint(RefU16(ba + 2u).v[uoff + 2u]);
+                const uint w3 = uint(RefU16(ba + 2u).v[uoff + 3u]);
+                float s = 0.0f;
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    const uint w = j == 0u ? w0 : (j == 1u ? w1
+                                                 : (j == 2u ? w2 : w3));
+                    const uint n0 = high ? ((w >> 4u) & 15u) : (w & 15u);
+                    const uint n1 = high ? ((w >> 12u) & 15u)
+                                         : ((w >> 8u) & 15u);
+                    s += float(skv[n0]) * xs[2u * j];
+                    s += float(skv[n1]) * xs[2u * j + 1u];
+                }
+                if (r == 0u) acc0 += s * d;
+                else if (r == 1u) acc1 += s * d;
+                else if (r == 2u) acc2 += s * d;
+                else acc3 += s * d;
+            }
+        }
+    }
+
+    const float s0 = subgroupAdd(acc0);
+    const float s1 = subgroupAdd(acc1);
+    const float s2 = subgroupAdd(acc2);
+    const float s3 = subgroupAdd(acc3);
+    if (lane == 0u) {
+        const uint base = flat_id * pc.out_dim + row0;
+        if (row0 < pc.out_dim) pc.dst.data[base] = s0;
+        if (row0 + 1u < pc.out_dim) pc.dst.data[base + 1u] = s1;
+        if (row0 + 2u < pc.out_dim) pc.dst.data[base + 2u] = s2;
+        if (row0 + 3u < pc.out_dim) pc.dst.data[base + 3u] = s3;
+    }
+}

@@ -1,0 +1,50 @@
+// Qwen4Exp Gated DeltaNet recurrent decode — Fase 3 column-shard.
+// One workgroup per (value head, column); 32 lanes; the column shard lives
+// in VGPRs; state load once, one token, state store once. Q/K arrive
+// pre-normalized from vk_gdn_norm_prepass. RMS/gate epilogue runs in
+// vk_gdn_recurrence_rms.comp.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_GOOGLE_include_directive : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float data[]; };
+layout(buffer_reference, std430) buffer RefF32W { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 q;
+    RefF32 k;
+    RefF32 v;
+    RefF32 decay;
+    RefF32 beta;
+    RefF32W state;
+    RefF32W core;
+    RefF32 qk_dot;
+    uint qk_heads;
+    uint value_heads;
+    uint key_dim;
+    uint value_dim;
+    uint n_tokens;
+    float eps;
+    /* TP dense value-head window: local head 0 is global head_base, rows are
+     * head_stride value heads apart (0 = compact window), and the local Q/K
+     * window starts at qk_head_base. */
+    uint head_base;
+    uint head_stride;
+    uint qk_head_base;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+#include "vk_gdn_recurrence_common.glsl"
+
+void main() {
+    float s_shard[DS4_GDN_ROWS_PER_LANE];
+    gdn_shard_load_state(s_shard);
+    for (uint token = 0u; token < pc.n_tokens; ++token) {
+        gdn_shard_token(token, s_shard);
+    }
+    gdn_shard_store(s_shard);
+}

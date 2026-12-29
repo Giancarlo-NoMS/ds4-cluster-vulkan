@@ -1,0 +1,204 @@
+// IQ2_XS selected gate/up matvec — v2 REGISTER-ONLY (llama.cpp mul_mat_vec
+// pattern), N=1 decode oriented.  EXPERIMENTAL — never the production default.
+//
+// What differs from the promoted staging kernel (control =
+// vk_matvec_iq2_xs_q8_k_selected_rows4.comp):
+//   * expert base/stride-index hoisted ONCE before the K loop — zero BDA
+//     lookups and zero index multiplications in the hot loop;
+//   * activation fragment (8 int8 per lane) kept in VGPRs and reused across
+//     the four output rows of the workgroup (control staged it in LDS and
+//     each 8-lane cluster re-read it);
+//   * one int accumulator per row in VGPRs, reduced with subgroupAdd over the
+//     full Wave32 (control reduced per cluster of 8 lanes);
+//   * no LDS, no barriers (zero shared memory traffic);
+//   * packed integer dot (dotPacked4x8EXT / OpSDot) on 4-element groups.
+//
+// Addressing (mirrors the control exactly):
+//   * bases mode (real decode): per-WG address =
+//       expert_bases[expert] + (row0 + r)*row_bytes + block*74   (row0 hoisted);
+//   * stride mode (harness/synthetic): per-WG block index =
+//       expert*stride_blocks + row0*blocks_per_row                (hoisted);
+//     per-row/block reads use pc.w.blocks[idx] like the control.
+//
+// Exactness: the integer per-lane partials are summed in different grouping
+// than the control but integer addition is associative, so per-block int
+// block_sum is identical; the float epilogue (sumf += d*float(block_sum) per
+// block, single *0.125f at the end) preserves the control's rounding order
+// per (slot,row).  Parity gates must stay 15480/0; stream greedy identical.
+//
+// Selection: DS4_QWEN_EXPERIMENTAL_IQ2_MATVEC_REG=1 (default OFF).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_GOOGLE_include_directive : require
+
+struct block_iq2_xs {
+    uint16_t d;
+    uint16_t qs[32];
+    uint8_t scales[8];
+};
+struct block_q8_k {
+    float d;
+    int8_t qs[256];
+    int16_t bsums[16];
+};
+
+layout(buffer_reference, std430) readonly buffer RefIQ2XS { block_iq2_xs blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefQ8K { block_q8_k blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) buffer RefF32Out { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefIQ2XS w;
+    RefQ8K x;
+    RefU32 selected;
+    RefF32Out dst;
+    uint64_t expert_stride_blocks;
+    uint in_dim;
+    uint out_dim;
+    uint n_slots;
+    uint n_tokens;
+    uint n_total_experts;
+    RefU64 expert_bases;
+    uint use_expert_bases;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+#include "iq2xs_tables.inc"
+
+float f16_bits(uint16_t bits) { return unpackFloat2x16(uint(bits)).x; }
+
+uint iq2xs_signs(uint sign_code) {
+    return sign_code ^ ((bitCount(sign_code) & 1u) << 7u);
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row0 = gl_WorkGroupID.x * 4u;
+    const uint flat_id = gl_WorkGroupID.y;
+    const uint token = flat_id / pc.n_slots;
+    const uint blocks_per_row = pc.in_dim / 256u;
+    const uint x_block = token * blocks_per_row;
+    const bool flat_valid = flat_id < pc.n_tokens * pc.n_slots;
+
+    // Hoisted addressing: ONE BDA lookup (bases mode) or ONE index
+    // computation (stride mode) per workgroup, before the K loop.
+    const uint expert = pc.selected.v[flat_id];
+    const bool expert_valid = expert < pc.n_total_experts;
+    const uint64_t row_bytes = uint64_t(blocks_per_row) * 74u;
+    uint64_t wb_abs = 0u;      /* bases mode: expert base + row0 offset */
+    uint w_idx0 = 0u;          /* stride mode: expert*stride + row0*bpb  */
+    const bool use_abs = pc.use_expert_bases != 0u;
+    if (use_abs) {
+        wb_abs = pc.expert_bases.v[expert] + uint64_t(row0) * row_bytes;
+    } else {
+        w_idx0 = expert * uint(pc.expert_stride_blocks) +
+                 row0 * blocks_per_row;
+    }
+
+    // VGPR accumulators: one float per output row of this workgroup.
+    float sumf[4] = float[4](0.0f, 0.0f, 0.0f, 0.0f);
+
+    for (uint block = 0u; block < blocks_per_row; block++) {
+        const uint xb = x_block + block;
+
+        // Activation fragment in VGPRs: elements [8*lane, 8*lane+8) of the
+        // Q8_K block are loaded once and reused by all four rows.
+        uint a0 = 0u;
+        uint a1 = 0u;
+        if (flat_valid && expert_valid) {
+            for (uint k = 0u; k < 4u; k++) {
+                a0 |= (uint(pc.x.blocks[xb].qs[8u * lane + k]) & 255u)
+                      << (8u * k);
+                a1 |= (uint(pc.x.blocks[xb].qs[8u * lane + 4u + k]) & 255u)
+                      << (8u * k);
+            }
+        }
+
+        int lane_sum[4] = int[4](0, 0, 0, 0);
+        if (flat_valid && expert_valid) {
+            for (uint r = 0u; r < 4u; r++) {
+                if (row0 + r < pc.out_dim) {
+                    // Hoisted base: weight pointer/index is a plain add.
+                    uint16_t d16;
+                    uint16_t code16;
+                    uint8_t sb;
+                    if (use_abs) {
+                        RefIQ2XS wb =
+                            RefIQ2XS(wb_abs + uint64_t(r) * row_bytes +
+                                     uint64_t(block) * 74u);
+                        d16 = wb.blocks[0].d;
+                        code16 = wb.blocks[0].qs[lane];
+                        sb = wb.blocks[0].scales[lane >> 2u];
+                    } else {
+                        const uint bi = w_idx0 + r * blocks_per_row + block;
+                        d16 = pc.w.blocks[bi].d;
+                        code16 = pc.w.blocks[bi].qs[lane];
+                        sb = pc.w.blocks[bi].scales[lane >> 2u];
+                    }
+                    const uint grid_index = uint(code16) & 511u;
+                    const uint signs = iq2xs_signs(uint(code16) >> 9u);
+                    const uint64_t grid = IQ2XS_GRID[grid_index];
+                    const uint glw = uint(grid & 0xffffffffu);
+                    const uint ghw = uint(grid >> 32u);
+                    const int scale = int(2u * (((lane & 3u) < 2u)
+                        ? (uint(sb) & 15u) : (uint(sb) >> 4u)) + 1u);
+                    uint q0 = 0u;
+                    uint q1 = 0u;
+                    for (uint k = 0u; k < 4u; k++) {
+                        const int b0 = int((glw >> (8u * k)) & 255u);
+                        const int b1 = int((ghw >> (8u * k)) & 255u);
+                        const int s0 = (signs & (1u << k)) != 0u ? -b0 : b0;
+                        const int s1 = (signs & (1u << (k + 4u))) != 0u ? -b1 : b1;
+                        q0 |= (uint(s0) & 255u) << (8u * k);
+                        q1 |= (uint(s1) & 255u) << (8u * k);
+                    }
+                    const int d = dotPacked4x8EXT(int(q0), int(a0)) +
+                                  dotPacked4x8EXT(int(q1), int(a1));
+                    lane_sum[r] = d * scale;
+                }
+            }
+        }
+
+        // Subgroup reduction over the full Wave32 (int-add is associative so
+        // the per-block total equals the control's cluster-of-8 total).
+        int block_sum[4];
+        for (uint r = 0u; r < 4u; r++)
+            block_sum[r] = subgroupAdd(lane_sum[r]);
+
+        if (lane == 0u && flat_valid && expert_valid) {
+            const float xd = pc.x.blocks[xb].d;
+            for (uint r = 0u; r < 4u; r++) {
+                if (row0 + r < pc.out_dim) {
+                    float wd;
+                    if (use_abs) {
+                        RefIQ2XS wb =
+                            RefIQ2XS(wb_abs + uint64_t(r) * row_bytes +
+                                     uint64_t(block) * 74u);
+                        wd = f16_bits(wb.blocks[0].d);
+                    } else {
+                        const uint bi = w_idx0 + r * blocks_per_row + block;
+                        wd = f16_bits(pc.w.blocks[bi].d);
+                    }
+                    sumf[r] += wd * xd * float(block_sum[r]);
+                }
+            }
+        }
+    }
+
+    if (lane == 0u && flat_valid && expert_valid) {
+        for (uint r = 0u; r < 4u; r++) {
+            if (row0 + r < pc.out_dim)
+                pc.dst.data[flat_id * pc.out_dim + row0 + r] =
+                    sumf[r] * 0.125f;
+        }
+    }
+}

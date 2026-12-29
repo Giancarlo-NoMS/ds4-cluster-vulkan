@@ -1,0 +1,86 @@
+// vk_qwen_q8_0_dequant_f16.comp — Qwen-only Q8_0 weight materialization.
+//
+// Cooperative matrix instructions consume native FP16 operands.  GGUF Q8_0
+// is not an INT8 cooperative-matrix operand, so this shader is the explicit
+// and auditable conversion boundary:
+//
+//     Q8_0 block (f16 scale + 32 int8 values) -> FP16 matrix element
+//
+// The source is row-major [out_dim][in_dim], matching the ordinary Qwen
+// matvec weight layout. WMMA consumes B as row-major [in_dim][out_dim], so
+// this explicit materialization also transposes the matrix. It is persistent
+// staging, not a reinterpretation of packed quantized bits. One workgroup
+// owns one 32-value Q8_0 block.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+struct block_q8_0 {
+    uint16_t d;
+    int8_t qs[32];
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ8 {
+    block_q8_0 blocks[];
+};
+layout(buffer_reference, std430) buffer RefF16W {
+    float16_t data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefQ8 w;
+    RefF16W dst;
+    uint n_values;
+    uint in_dim;
+    uint out_dim;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+// IEEE-754 binary32 -> binary16, round-to-nearest-even.  The Q8_0 scale is
+// already binary16 and qs is an integer, but the product can still cross a
+// half-precision rounding boundary, so keep the conversion explicit.
+uint f16_bits(float x) {
+    const uint bits = floatBitsToUint(x);
+    const uint sign = (bits >> 16u) & 0x8000u;
+    const uint exp8 = (bits >> 23u) & 0xffu;
+    const uint mant = bits & 0x007fffffu;
+    const int e = int(exp8) - 127 + 15;
+    if (exp8 == 0xffu)
+        return sign | 0x7c00u | (mant != 0u ? 0x0200u : 0u);
+    if (e >= 0x1f)
+        return sign | 0x7c00u;
+    if (e <= 0) {
+        const uint sm = mant | 0x00800000u;
+        const int shift = 14 - e;
+        if (shift >= 25) return sign;
+        uint h = sm >> uint(shift);
+        const uint halfway = 1u << uint(shift - 1);
+        const uint rem = sm & ((1u << uint(shift)) - 1u);
+        if (rem > halfway || (rem == halfway && (h & 1u) != 0u)) h++;
+        return sign | h;
+    }
+    uint h = (uint(e) << 10u) | (mant >> 13u);
+    const uint rem = mant & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) h++;
+    return sign | h;
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint index = gl_WorkGroupID.x * 32u + lane;
+    if (index >= pc.n_values) return;
+    const uint src_row = index / pc.in_dim;
+    const uint k = index - src_row * pc.in_dim;
+    const uint block = src_row * (pc.in_dim / 32u) + k / 32u;
+    const int signed_q = int(pc.w.blocks[block].qs[lane]);
+    const float scale = unpackFloat2x16(uint(pc.w.blocks[block].d)).x;
+    const uint dst_index = k * pc.out_dim + src_row;
+    pc.dst.data[dst_index] = float16_t(
+        unpackFloat2x16(f16_bits(scale * float(signed_q))).x);
+}

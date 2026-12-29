@@ -1,0 +1,71 @@
+// vk_qwen_attention_indexed_tiled_compact_splitk_reduce.comp — stage-2
+// merge of the split-K QSA compact attention partials.
+//
+// One workgroup per query head; one invocation per head dimension (256).
+// Merges the stage-1 partials with the standard online-softmax rescale:
+//   m = max_s m_s            (over splits with l_s > 0)
+//   O = sum_s O_s * exp(m_s - m)
+//   l = sum_s l_s * exp(m_s - m)
+//   out = O / l
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 partial_o;
+    RefF32 partial_ml;
+    RefF32W dst;
+    uint n_head;
+    uint n_splits;
+    uint head_dim;
+    uint pad;
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+const uint MAX_SPLITS = 16u;
+const uint HD = 256u;
+
+shared float s_m[MAX_SPLITS];
+shared float s_l[MAX_SPLITS];
+shared float s_w[MAX_SPLITS];
+shared float s_inv_l;
+
+void main() {
+    const uint head = gl_WorkGroupID.x;
+    const uint d = gl_LocalInvocationID.x;
+    if (head >= pc.n_head || d >= pc.head_dim || pc.n_splits == 0u ||
+        pc.n_splits > MAX_SPLITS)
+        return;
+
+    if (d < pc.n_splits) {
+        const uint ml = (head * pc.n_splits + d) * 2u;
+        s_m[d] = pc.partial_ml.v[ml + 0u];
+        s_l[d] = pc.partial_ml.v[ml + 1u];
+    }
+    barrier();
+
+    if (d == 0u) {
+        float m = -3.402823466e+38f;
+        for (uint s = 0u; s < pc.n_splits; ++s) {
+            if (s_l[s] > 0.0f) m = max(m, s_m[s]);
+        }
+        float lt = 0.0f;
+        for (uint s = 0u; s < pc.n_splits; ++s) {
+            const float w = (s_l[s] > 0.0f && m > -3.402823466e+38f)
+                ? exp(s_m[s] - m) : 0.0f;
+            s_w[s] = w;
+            lt += s_l[s] * w;
+        }
+        s_inv_l = lt > 0.0f ? 1.0f / lt : 0.0f;
+    }
+    barrier();
+
+    float o = 0.0f;
+    for (uint s = 0u; s < pc.n_splits; ++s)
+        o += pc.partial_o.v[(head * pc.n_splits + s) * HD + d] * s_w[s];
+    pc.dst.v[head * HD + d] = o * s_inv_l;
+}

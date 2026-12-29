@@ -1,0 +1,39 @@
+// vk_add_rms_norm_weight.comp — fused residual + RMSNorm with learned weight.
+// Mirrors Metal kernel_add_rms_norm_mul_f32_4 (metal/norm.metal):
+//   sum = a + b;  norm = rms(sum) * w
+// One wave (32 lanes) per row; single subgroupAdd reduction.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(buffer_reference, std430) readonly buffer RefF32 { float data[]; };
+layout(buffer_reference, std430) buffer RefF32W { float data[]; };
+layout(push_constant, std430) uniform PC {
+    RefF32 a;      // f32 input (rows x n)
+    RefF32 b;      // f32 input (rows x n)
+    RefF32 w;      // f32 weight (n)
+    RefF32W sum_out;   // f32 a+b (rows x n)
+    RefF32W norm_out;  // f32 rms(sum)*w (rows x n)
+    uint n;
+    uint rows;
+    float eps;
+    uint pad;
+} pc;
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) return;
+    const uint base = row * pc.n;
+    const uint lane = gl_LocalInvocationID.x;
+    float sum = 0.0f;
+    for (uint i = lane; i < pc.n; i += 32u) {
+        const float v = pc.a.data[base + i] + pc.b.data[base + i];
+        pc.sum_out.data[base + i] = v;
+        sum += v * v;
+    }
+    sum = subgroupAdd(sum);
+    const float scale = 1.0f / sqrt(sum / float(pc.n) + pc.eps);
+    for (uint i = lane; i < pc.n; i += 32u) {
+        pc.norm_out.data[base + i] = pc.sum_out.data[base + i] * scale * pc.w.data[i];
+    }
+}

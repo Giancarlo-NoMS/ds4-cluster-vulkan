@@ -1,0 +1,42 @@
+ds4: Linux vulkan backend set oom_score_adj=1000
+ds4: cooperative-matrix shapes (14, showing 14): 16x16x16 16x16x16 16x16x16 16x16x16 16x16x16 16x16x16 16x16x16 16x16x16 16x16x16 16x16x16 16x16x16 16x16x16 16x16x16 16x16x16
+ds4: pipeline cache loaded (1822304 bytes)
+ds4: Vulkan backend: AMD Radeon 780M Graphics (RADV PHOENIX) (device subgroup 64, pipelines subgroup 32, min host import align 4096, coopmat available, integer-dot4 available)
+ds4: pipeline warm-up: 127 pipelines in 0.0 s
+ds4: vulkan model arena copy: 46.55 / 73.45 GiB
+ds4: vulkan model arena copy: 73.44 / 73.45 GiB
+ds4: arena page touch chunk 1/2 (47664 MiB @ off 10980448): 123.3 ms ok
+ds4: arena page touch chunk 2/2 (27540 MiB @ off 49990775808): 68.1 ms ok
+ds4: Qwen4Exp Vulkan GPU-only executor active: model graph on GPU; CPU limited to host control and sampling; quantized matvecs + GDN recurrence + PLE gather staging + one-node GPU executor
+ds4: Qwen Vulkan policy: prefill=auto_chunk/default | moe_rowlists=quarantined | output_tiled=quarantined | output_argmax=quarantined | dp4/rows4/router_parallel=auto(capability) | use DS4_QWEN_EXPERIMENTAL_* for quarantined A/B
+ds4: Qwen Vulkan policy detail: capability-driven selection (device integer-dot4=auto, clustered=auto, wave32=auto); override via DS4_QWEN_DISABLE_* or DS4_QWEN_EXPERIMENTAL_* only
+ds4-bench: context buffers 60.03 MiB (ctx=1029, backend=vulkan, prefill_chunk=1029, raw_kv_rows=1280, compressed_kv_rows=3)
+ds4: Qwen QSA cache mode=kv-bf16 k_f16=0 v_f16=0 k_bf16=1 v_bf16=1 hybrid=0 hot_window=0 index_f16=0 index_bf16=0
+ds4: Qwen Vulkan prefill autotune: ctx=1029 MemAvailable=15.07 GiB scratch/token=0.88 MiB selected=128
+ds4: Qwen Vulkan GDN bridge enabled: persistent state 108.00 MiB
+ds4: Q8_0 matvec LOAD_MODE=0 (0=scalar i8, 1=uvec4 windows)
+ds4: Q8_0 matvec tiled kernel (n_tok=128)
+ds4: Qwen Q5_K x Q8_K packed integer-dot rows4 path active
+ds4: Qwen D3 GDN projection no-barrier mode active
+ds4: Qwen GDN ssm_out Q6_K x Q8_K default path active
+ds4: Qwen Q6_K x Q8_K packed integer-dot rows4 path active
+ds4: Qwen router parallel subgroup reduction active
+ds4: Qwen MoE fused gate+up+SwiGLU Wave32 tile active
+ds4: Qwen MoE IQ4_NL weighted down-reduce Wave32 tile active
+ds4: Qwen Q6_K x F32 shared-activation rows4 path active
+ds4: Qwen Q4_K x Q8_K packed integer-dot rows4 path active
+ds4: Qwen4Exp Vulkan GDN front-end active: QKV/z/alpha/beta projections + causal convolution on GPU (Q/K/V/z/history/coefficients remain device-resident)
+ds4: Qwen4Exp Vulkan GDN output projection active: ssm_out on GPU (resident executor keeps block device-resident)
+ds4: Qwen4Exp Vulkan MoE router active: F32 gate_inp on device, logits kept on device for top-10 selection
+ds4: Qwen IQ2_XS selected rows4 Wave32 path active
+ds4: Qwen IQ4_NL selected rows4 Wave32 path active
+ds4: Qwen4Exp Vulkan MoE device router active: 512-expert top-10, address-table selected IQ2_XS/IQ4_NL bodies and weighted reduction remain on device
+ds4: Qwen4Exp Vulkan shared expert active: Q5_K/Q6_K gate/up SwiGLU + Q8_0 down on device; device-combine may keep the final result resident
+ds4: Qwen IQ3_XXS selected rows4 Wave32 path active
+ds4: materialized Qwen host full-attention KV mirror (48 MiB)
+ds4: materialized Qwen host full-attention KV mirror (48 MiB)
+ds4: materialized Qwen host full-attention KV mirror (48 MiB)
+ds4: materialized Qwen host full-attention KV mirror (48 MiB)
+ds4: materialized Qwen host full-attention KV mirror (48 MiB)
+ds4: materialized Qwen host full-attention KV mirror (48 MiB)
+ds4: materialized Qwen host full-attention KV mirror (48 MiB)

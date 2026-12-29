@@ -1,0 +1,65 @@
+// vk_matvec_f32_hc_inject.comp — wide F32 matvec for the HC inject projection.
+//
+// Same contract and vec4 weight/activation layout as vk_matvec_f32.comp, but
+// one workgroup of 256 lanes owns one (output row, token) instead of one
+// 32-lane wave.  The 10240-element dot is split over 256 lanes (10 vec4
+// iterations each) and reduced by two subgroup stages plus LDS.  The
+// reduction tree differs from the narrow shader, so the path is selected only
+// for the HC inject shape (in_dim = 10240, out_dim <= 8, n_tok = 1).
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { vec4 data[]; };
+layout(buffer_reference, std430) buffer RefF32W { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 w;      // f32 weights (out_dim x in_dim), vec4 view
+    RefF32 x;      // f32 activations (n_tok x in_dim), vec4 view
+    RefF32W dst;   // f32 output (n_tok x out_dim)
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    uint pad;
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+const uint INJ_LANES = 256u;
+const uint INJ_WARPS = INJ_LANES / 32u;
+
+shared float s_part[INJ_WARPS];
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint wid = gl_SubgroupID;
+    const uint wlane = gl_SubgroupInvocationID;
+    const uint row = gl_WorkGroupID.x;
+    const uint tok = gl_WorkGroupID.y;
+    if (row >= pc.out_dim || tok >= pc.n_tok) return;
+    const uint wrow = row * pc.in_dim;
+    const uint xrow = tok * pc.in_dim;
+
+    float sumf = 0.0f;
+    /* One vec4 per lane per 1024-element tile: 10 iterations for 10240. */
+    const uint main_end = pc.in_dim & ~(INJ_LANES * 4u - 1u);
+    for (uint base = 0u; base < main_end; base += INJ_LANES * 4u) {
+        const uint off = (base >> 2u) + lane;
+        sumf += dot(pc.w.data[(wrow >> 2u) + off],
+                    pc.x.data[(xrow >> 2u) + off]);
+    }
+    for (uint e0 = main_end + lane; e0 < pc.in_dim; e0 += INJ_LANES) {
+        sumf += pc.w.data[(wrow + e0) / 4u][(wrow + e0) % 4u] *
+                pc.x.data[(xrow + e0) / 4u][(xrow + e0) % 4u];
+    }
+    sumf = subgroupAdd(sumf);
+    if (wlane == 0u) s_part[wid] = sumf;
+    barrier();
+    if (wid == 0u) {
+        float total = wlane < INJ_WARPS ? s_part[wlane] : 0.0f;
+        total = subgroupAdd(total);
+        if (wlane == 0u)
+            pc.dst.data[tok * pc.out_dim + row] = total;
+    }
+}

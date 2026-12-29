@@ -1,0 +1,131 @@
+// Token-tiled F32 GEMM for the Qwen router (backlog #1 of the 2026-09-12
+// prefill campaign).
+//
+// Baseline: vk_matvec_f32_rows4 — one workgroup per 4 output rows x 4 token
+// rows.  It stages each 128-float weight tile in LDS and reuses it across
+// four token subgroups, but still re-reads every weight row from DRAM once
+// per four tokens: at M=128 the 5,12 MiB router matrix crosses the memory
+// bus 32 times (163,8 MiB per layer, ~96 GB/s of the chunk budget).
+//
+// This kernel keeps the exact production arithmetic of the rows4 path:
+//
+//   * lane l accumulates K elements base + 4*l .. base + 4*l + 3, with
+//     base increasing in steps of 128 (same vec4 dot and same per-lane
+//     accumulation order);
+//   * the result is reduced with the same subgroupAdd(32) tree;
+//   * the scalar tail (main_end + lane, step 32) runs after the main loop.
+//
+// The work decomposition changes in two dimensions:
+//
+//   * TM tokens per workgroup: each weight vec4 is loaded once and reused
+//     for every token in the tile (weight traffic / (TM/4));
+//   * R rows per subgroup: each activation vec4 is loaded once and reused
+//     for R output rows (activation traffic / R).
+//
+// Both are specialization constants so the island can sweep the register
+// pressure / memory traffic trade-off without new modules.  Production uses
+// R=4 with TM=8 (<256 tokens) or TM=16 and the LDS activation tile.
+//
+// Grid: (ceil(out_dim / (4*R)), ceil(n_tok/TM)).
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { vec4 data[]; };
+layout(buffer_reference, std430) buffer RefF32W { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 w;      // f32 weights (out_dim x in_dim), vec4 view
+    RefF32 x;      // f32 activations (n_tok x in_dim), vec4 view
+    RefF32W dst;   // f32 output (n_tok x out_dim)
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    uint pad;
+} pc;
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint TM = 16u; // tokens per workgroup
+layout(constant_id = 1) const uint R = 1u;   // output rows per subgroup
+layout(constant_id = 2) const uint LDS_X = 0u; // stage activations in LDS
+
+// Activation tile for one 128-float K chunk: [token][lane].  Only used when
+// LDS_X is enabled; it removes the 4x duplicated global x reads (one per
+// subgroup) at the cost of one barrier pair per K chunk.
+shared vec4 xtile[TM * 32u];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row0 = (gl_WorkGroupID.x * 4u + gl_SubgroupID) * R;
+    const uint tok0 = gl_WorkGroupID.y * TM;
+
+    float acc[R][TM];
+    [[unroll]] for (uint r = 0u; r < R; r++)
+        [[unroll]] for (uint t = 0u; t < TM; t++)
+            acc[r][t] = 0.0f;
+
+    const uint main_end = pc.in_dim & ~127u;
+    for (uint base = 0u; base < main_end; base += 128u) {
+        vec4 wv[R];
+        [[unroll]] for (uint r = 0u; r < R; r++) {
+            const uint row = row0 + r;
+            wv[r] = row < pc.out_dim
+                ? pc.w.data[(row * pc.in_dim + base) / 4u + lane]
+                : vec4(0.0f);
+        }
+        if (LDS_X != 0u) {
+            /* Cooperative load of TM tokens x 128 floats. */
+            [[unroll]] for (uint u = 0u; u < (TM * 32u + 127u) / 128u; u++) {
+                const uint idx = gl_LocalInvocationIndex + u * 128u;
+                if (idx >= TM * 32u) break;
+                const uint t = idx >> 5u;
+                const uint l = idx & 31u;
+                const uint tok = tok0 + t;
+                xtile[idx] = tok < pc.n_tok
+                    ? pc.x.data[(tok * pc.in_dim + base) / 4u + l]
+                    : vec4(0.0f);
+            }
+            barrier();
+        }
+        [[unroll]] for (uint t = 0u; t < TM; t++) {
+            const uint tok = tok0 + t;
+            if (tok >= pc.n_tok) continue;
+            const vec4 xv = LDS_X != 0u
+                ? xtile[t * 32u + lane]
+                : pc.x.data[(tok * pc.in_dim + base) / 4u + lane];
+            [[unroll]] for (uint r = 0u; r < R; r++)
+                acc[r][t] += dot(wv[r], xv);
+        }
+        if (LDS_X != 0u) barrier();
+    }
+
+    /* Rare scalar tail for the generic F32 contract (the router K=2560 is a
+     * multiple of 128).  Same expression order as the rows4 production. */
+    [[unroll]] for (uint r = 0u; r < R; r++) {
+        const uint row = row0 + r;
+        if (row >= pc.out_dim) continue;
+        const uint wrow = row * pc.in_dim;
+        [[unroll]] for (uint t = 0u; t < TM; t++) {
+            const uint tok = tok0 + t;
+            if (tok >= pc.n_tok) continue;
+            const uint xrow = tok * pc.in_dim;
+            for (uint e0 = main_end + lane; e0 < pc.in_dim; e0 += 32u) {
+                acc[r][t] += pc.w.data[(wrow + e0) / 4u][e0 % 4u] *
+                             pc.x.data[(xrow + e0) / 4u][e0 % 4u];
+            }
+        }
+    }
+
+    [[unroll]] for (uint r = 0u; r < R; r++) {
+        const uint row = row0 + r;
+        if (row >= pc.out_dim) continue;
+        [[unroll]] for (uint t = 0u; t < TM; t++) {
+            const uint tok = tok0 + t;
+            if (tok >= pc.n_tok) continue;
+            const float tot = subgroupAdd(acc[r][t]);
+            if (lane == 0u) pc.dst.data[tok * pc.out_dim + row] = tot;
+        }
+    }
+}

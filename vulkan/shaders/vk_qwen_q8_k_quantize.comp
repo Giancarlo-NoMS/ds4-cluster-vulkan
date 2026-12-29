@@ -1,0 +1,96 @@
+// vk_qwen_q8_k_quantize.comp — device-side Qwen Q8_K activation quantizer.
+//
+// Mirrors ds4_quantize_row_q8_K(): one 256-value Q8_K block per workgroup,
+// with the first value winning an absmax tie. The complete 292-byte block is
+// written so the result can be consumed by IQ2_XS/Q8_K expert matvecs and by
+// the existing K-family CPU reference layout without a host round-trip.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+struct block_q8_k {
+    float d;
+    int8_t qs[256];
+    int16_t bsums[16];
+};
+
+layout(buffer_reference, std430) readonly buffer RefF32 {
+    float data[];
+};
+layout(buffer_reference, std430) buffer RefQ8K {
+    block_q8_k blocks[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefF32 x;
+    RefQ8K dst;
+    uint in_dim;
+    uint n_tok;
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+shared float s_abs[256];
+shared float s_value[256];
+shared uint s_index[256];
+shared int s_q[256];
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint block = gl_WorkGroupID.x;
+    const uint token = gl_WorkGroupID.y;
+    const uint block_count = pc.in_dim / 256u;
+    if (block >= block_count || token >= pc.n_tok) return;
+
+    const uint index = token * pc.in_dim + block * 256u + lane;
+    const float value = pc.x.data[index];
+    s_abs[lane] = abs(value);
+    s_value[lane] = value;
+    s_index[lane] = lane;
+    memoryBarrierShared();
+    barrier();
+
+    /* The CPU reference uses a strict '>' scan, so preserve the lowest index
+     * when equal absolute maxima meet during the tree reduction. */
+    for (uint stride = 128u; stride != 0u; stride >>= 1u) {
+        if (lane < stride) {
+            const uint other = lane + stride;
+            if (s_abs[other] > s_abs[lane] ||
+                (s_abs[other] == s_abs[lane] &&
+                 s_index[other] < s_index[lane])) {
+                s_abs[lane] = s_abs[other];
+                s_value[lane] = s_value[other];
+                s_index[lane] = s_index[other];
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+
+    const float max_value = s_value[0];
+    const float amax = s_abs[0];
+    const uint dst_block = token * block_count + block;
+    if (lane == 0u)
+        pc.dst.blocks[dst_block].d = amax == 0.0f ? 0.0f : -max_value / 127.0f;
+
+    int q = 0;
+    if (amax != 0.0f) {
+        /* ds4_quantize_row_q8_K() uses lrintf(-127/max * x), whose default
+         * rounding mode is nearest-even on the supported host builds. */
+        q = int(roundEven((-127.0f / max_value) * value));
+        q = clamp(q, -128, 127);
+    }
+    s_q[lane] = q;
+    pc.dst.blocks[dst_block].qs[lane] = int8_t(q);
+    memoryBarrierShared();
+    barrier();
+
+    if (lane < 16u) {
+        int sum = 0;
+        for (uint i = 0u; i < 16u; i++)
+            sum += s_q[lane * 16u + i];
+        pc.dst.blocks[dst_block].bsums[lane] = int16_t(sum);
+    }
+}

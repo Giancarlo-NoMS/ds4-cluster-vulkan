@@ -1,0 +1,472 @@
+// vk_attn_prefill_tiled.comp — OT-5.1 tiled batched FlashAttention for
+// prefill/ubatch decode (plan_ot.md OT-5.1). Same semantics and BIT-EXACT
+// math as vk_attn_prefill.comp (one wave32 per (query, head), f16-rounded
+// Q/K/V, f32 online softmax, per-query mask gates, virtual sink after all
+// keys), but the workgroup covers a TILE of 16 queries x 1 head:
+//   8 wave32 warps, warp w owns queries [2w, 2w+1] of the tile; lane owns
+//   16 of the 512 dims (exactly the baseline's lane mapping).
+//
+// Why: the prefill decomposition (MEASUREMENTS §9.5) shows vk_attn_prefill
+// at 42% of prefill GPU time (1.19 s/layer at ctx 1024) re-reading K/V
+// rows once per (query, head) — ~84 GB/layer of traffic at ~70 GB/s.
+// The tile cuts the DRAM traffic ~16x: each key's K/V row is loaded once
+// per warp (2 queries) and the 8 warps of the workgroup re-read the same
+// rows within a short window, which the 2 MB L2 serves (no LDS staging:
+// at 2 KB/key the LDS round-trip costs more than it saves).
+//
+// Per query the computation is IDENTICAL to the baseline: same lane
+// partials (16 dims), same subgroupAdd reduction, same online-softmax
+// order, same per-query V gate (score > -1e30 keeps -0.0 semantics: an
+// unconditional O += 0*V would flip -0.0 to +0.0).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_NV_explicit_typecast : require
+
+layout(buffer_reference, std430) readonly buffer Bf32 { float v[]; };
+layout(buffer_reference, std430) readonly buffer Bf16 { float16_t v[]; };
+layout(buffer_reference, std430) readonly buffer Bf32v4 { vec4 data[]; };
+layout(buffer_reference, std430) readonly buffer Bf16v4 { f16vec4 data[]; };
+layout(buffer_reference, std430) readonly buffer Bi32 { int v[]; };
+layout(buffer_reference, std430) buffer Bf32W { float v[]; };
+
+/* Push layout identical to vk_attn_prefill.comp (108 B): the wrapper can
+ * dispatch either kernel with the same args. */
+layout(push_constant, std430) uniform PC {
+    Bf32 q;        // f32 [n_q][n_head][head_dim]
+    Bf32 raw;      // f32 keys (contiguous batch rows or ring)
+    Bf16 comp;     // f16 [n_comp][head_dim] (COMP_F16)
+    Bf32 comp32;   // f32 [n_comp][head_dim] (else; consumed f16-rounded)
+    Bf32 cmask;    // f32 [n_q][n_comp] explicit comp mask
+    Bf32 sinks;    // f32 [n_head] virtual sink scores
+    Bf32W dst;     // f32 [n_q][n_head][head_dim]
+    uint n_q;
+    uint pos0;         // query logical base position
+    uint first_kpos;   // raw key 0 logical position
+    uint n_kv;         // raw key rows
+    uint n_comp;       // compressed key rows
+    uint window;       // 0 = no window
+    uint ratio;        // compression ratio (comp visibility)
+    uint flags;        // bit0 RING, bit1 HAS_COMP, bit2 USE_COMP_MASK, bit3 COMP_F16
+    uint n_head;
+    uint head_dim;
+    uint raw_cap;      // ring capacity (RING)
+    uint raw_start;    // first ring slot (RING)
+    float scale;
+} pc; /* 100 B */
+
+const float NEG_FLT_HALF = -1.7014118e+38; /* -FLT_MAX/2 */
+const float NEG_INF = -1.7014118e+38;
+
+/* RNE f16 rounding (RADV packHalf2x16 is RTZ; Metal half cast is RNE). */
+float f16r(float x) {
+    uint bits = floatBitsToUint(x);
+    const uint sign = (bits >> 16) & 0x8000u;
+    const int e = int((bits >> 23) & 0xffu) - 127 + 15;
+    const uint m = bits & 0x7fffffu;
+    uint h;
+    if (((bits >> 23) & 0xffu) == 0xffu) {
+        h = sign | 0x7c00u | (m != 0u ? 0x200u : 0u);
+    } else if (e >= 0x1f) {
+        h = sign | 0x7c00u;
+    } else if (e <= 0) {
+        const uint sm = m | 0x800000u;
+        const int shift = 14 - e;
+        if (shift >= 25) {
+            h = sign;
+        } else {
+            uint r = sm >> shift;
+            const uint rem = sm & ((1u << shift) - 1u);
+            const uint hbit = 1u << (shift - 1);
+            if (rem > hbit || (rem == hbit && (r & 1u) != 0u)) r++;
+            h = sign | r;
+        }
+    } else {
+        h = (uint(e) << 10) | (m >> 13);
+        const uint rem = m & 0x1fffu;
+        if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) h++;
+        h = sign | h;
+    }
+    return unpackHalf2x16(h).x;
+}
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint tile = gl_WorkGroupID.x;       /* 16 queries per tile */
+    const uint head = gl_WorkGroupID.y;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint w = lane >> 5u;                /* warp 0..7 */
+    const uint l = lane & 31u;                /* lane 0..31 */
+    const uint hd = pc.head_dim;
+    const uint q0 = tile * 16u + w * 2u;      /* this warp's first query */
+
+    /* q16 for the warp's two queries (baseline lane mapping: lane owns
+     * dims [l*16, l*16+16)). */
+    float q16[2][16];
+    #pragma unroll
+    for (uint qq = 0u; qq < 2u; qq++) {
+        const uint qrow = q0 + qq;
+        if (qrow < pc.n_q) {
+            const uint qbase = (qrow * pc.n_head + head) * hd;
+            {
+                const uint qo = qbase / 4u + l * 4u;
+                Bf32v4 q4 = Bf32v4(uint64_t(pc.q));
+                const vec4 qv0 = q4.data[qo + 0u];
+                const vec4 qv1 = q4.data[qo + 1u];
+                const vec4 qv2 = q4.data[qo + 2u];
+                const vec4 qv3 = q4.data[qo + 3u];
+                q16[qq][0] = f16r(qv0.x); q16[qq][1] = f16r(qv0.y);
+                q16[qq][2] = f16r(qv0.z); q16[qq][3] = f16r(qv0.w);
+                q16[qq][4] = f16r(qv1.x); q16[qq][5] = f16r(qv1.y);
+                q16[qq][6] = f16r(qv1.z); q16[qq][7] = f16r(qv1.w);
+                q16[qq][8] = f16r(qv2.x); q16[qq][9] = f16r(qv2.y);
+                q16[qq][10] = f16r(qv2.z); q16[qq][11] = f16r(qv2.w);
+                q16[qq][12] = f16r(qv3.x); q16[qq][13] = f16r(qv3.y);
+                q16[qq][14] = f16r(qv3.z); q16[qq][15] = f16r(qv3.w);
+            }
+        }
+    }
+
+    float M[2] = { NEG_FLT_HALF, NEG_FLT_HALF };
+    float S[2] = { 0.0f, 0.0f };
+    float O[2][16];
+    #pragma unroll
+    for (uint qq = 0u; qq < 2u; qq++)
+        for (uint i = 0u; i < 16u; i++) O[qq][i] = 0.0f;
+
+    /* ---- Campanha 8 (AUDIT §6/rank 8): poda exata portada do
+     * vk_attn_prefill.comp promovido.  Cada query do warp tem seus
+     * próprios bounds raw/comp; o warp percorre a UNIÃO das janelas raw
+     * (a linha K/V é carregada uma vez por warp por chave) e a máscara
+     * por query torna a chave fora de faixa uma identidade exata no
+     * softmax online — uma chave mascarada só acumula S=1 no estado
+     * inicial todo-mascarado, exatamente como a primeira chave válida do
+     * caminho denso, então o resultado por query é bit-idêntico.  A parte
+     * comprimida mantém a contagem de visibilidade por query (ou os IDs
+     * selecionados no modo topk, em ordem ascendente). */
+    const bool use_cmask = (pc.flags & 4u) != 0u;
+    const bool use_topk = (pc.flags & 16u) != 0u;
+    uint raw_lo[2], raw_hi[2];
+    bool raw_any[2];
+    uint comp_hi[2];
+    #pragma unroll
+    for (uint qq = 0u; qq < 2u; qq++) {
+        raw_lo[qq] = 0u; raw_hi[qq] = 0u; raw_any[qq] = false;
+        comp_hi[qq] = 0u;
+        const uint qrow = q0 + qq;
+        if (qrow >= pc.n_q) continue;
+        const uint qpos = pc.pos0 + qrow;
+        if (qpos >= pc.first_kpos) {
+            uint last = qpos - pc.first_kpos;
+            if (last >= pc.n_kv) last = pc.n_kv - 1u;
+            raw_hi[qq] = last;
+            if (pc.window != 0u && qpos >= pc.window) {
+                const uint lo_pos = qpos - pc.window + 1u;
+                if (lo_pos > pc.first_kpos)
+                    raw_lo[qq] = lo_pos - pc.first_kpos;
+            }
+            raw_any[qq] = raw_lo[qq] <= raw_hi[qq];
+        }
+        comp_hi[qq] = pc.n_comp;
+        if (!use_cmask && !use_topk && pc.ratio != 0u) {
+            const uint vis = (qpos + 1u) / pc.ratio;
+            if (vis < comp_hi[qq]) comp_hi[qq] = vis;
+        }
+    }
+    uint raw_union_lo = 0xffffffffu, raw_union_hi = 0u;
+    #pragma unroll
+    for (uint qq = 0u; qq < 2u; qq++) {
+        if (raw_any[qq]) {
+            raw_union_lo = min(raw_union_lo, raw_lo[qq]);
+            raw_union_hi = max(raw_union_hi, raw_hi[qq]);
+        }
+    }
+
+    /* raw keys: união das janelas, K/V carregados uma vez por warp */
+    if (raw_union_lo <= raw_union_hi) {
+        for (uint k = raw_union_lo; k <= raw_union_hi; k++) {
+            float row[16];
+            const uint vrow = ((pc.flags & 1u) != 0u)
+                                  ? (pc.raw_start + k) % pc.raw_cap : k;
+            const uint ko = (vrow * hd) / 4u + l * 4u;
+            const vec4 r0 = Bf32v4(uint64_t(pc.raw)).data[ko + 0u];
+            const vec4 r1 = Bf32v4(uint64_t(pc.raw)).data[ko + 1u];
+            const vec4 r2 = Bf32v4(uint64_t(pc.raw)).data[ko + 2u];
+            const vec4 r3 = Bf32v4(uint64_t(pc.raw)).data[ko + 3u];
+            row[0] = f16r(r0.x); row[1] = f16r(r0.y);
+            row[2] = f16r(r0.z); row[3] = f16r(r0.w);
+            row[4] = f16r(r1.x); row[5] = f16r(r1.y);
+            row[6] = f16r(r1.z); row[7] = f16r(r1.w);
+            row[8] = f16r(r2.x); row[9] = f16r(r2.y);
+            row[10] = f16r(r2.z); row[11] = f16r(r2.w);
+            row[12] = f16r(r3.x); row[13] = f16r(r3.y);
+            row[14] = f16r(r3.z); row[15] = f16r(r3.w);
+
+            float score[2];
+            float vs[2];
+            #pragma unroll
+            for (uint qq = 0u; qq < 2u; qq++) {
+                const uint qrow = q0 + qq;
+                if (qrow >= pc.n_q) continue;
+                float sc = NEG_INF;
+                if (raw_any[qq] && k >= raw_lo[qq] && k <= raw_hi[qq]) {
+                    float dot = 0.0f;
+                    for (uint i = 0u; i < 16u; i++)
+                        dot += q16[qq][i] * row[i];
+                    dot = subgroupAdd(dot);
+                    sc = dot * pc.scale;
+                }
+                score[qq] = sc;
+                const float m2 = max(M[qq], sc);
+                const float ms = exp(M[qq] - m2);
+                vs[qq] = exp(sc - m2);
+                S[qq] = S[qq] * ms + vs[qq];
+                for (uint i = 0u; i < 16u; i++) O[qq][i] *= ms;
+                M[qq] = m2;
+            }
+
+            const uint vo = (vrow * hd) / 4u + l * 4u;
+            {
+                const vec4 r0 = Bf32v4(uint64_t(pc.raw)).data[vo + 0u];
+                const vec4 r1 = Bf32v4(uint64_t(pc.raw)).data[vo + 1u];
+                const vec4 r2 = Bf32v4(uint64_t(pc.raw)).data[vo + 2u];
+                const vec4 r3 = Bf32v4(uint64_t(pc.raw)).data[vo + 3u];
+                row[0] = f16r(r0.x); row[1] = f16r(r0.y);
+                row[2] = f16r(r0.z); row[3] = f16r(r0.w);
+                row[4] = f16r(r1.x); row[5] = f16r(r1.y);
+                row[6] = f16r(r1.z); row[7] = f16r(r1.w);
+                row[8] = f16r(r2.x); row[9] = f16r(r2.y);
+                row[10] = f16r(r2.z); row[11] = f16r(r2.w);
+                row[12] = f16r(r3.x); row[13] = f16r(r3.y);
+                row[14] = f16r(r3.z); row[15] = f16r(r3.w);
+            }
+            #pragma unroll
+            for (uint qq = 0u; qq < 2u; qq++) {
+                const uint qrow = q0 + qq;
+                if (qrow >= pc.n_q) continue;
+                if (score[qq] <= -1.0e30f) continue;
+                for (uint i = 0u; i < 16u; i++)
+                    O[qq][i] += vs[qq] * row[i];
+            }
+        }
+    }
+
+    /* compressed keys */
+    if (!use_topk) {
+        uint chi = 0u;
+        #pragma unroll
+        for (uint qq = 0u; qq < 2u; qq++) chi = max(chi, comp_hi[qq]);
+        for (uint c = 0u; c < chi; c++) {
+            float row[16];
+            const uint ko = (c * hd) / 4u + l * 4u;
+            if ((pc.flags & 8u) != 0u) {
+                const f16vec4 r0 = Bf16v4(uint64_t(pc.comp)).data[ko + 0u];
+                const f16vec4 r1 = Bf16v4(uint64_t(pc.comp)).data[ko + 1u];
+                const f16vec4 r2 = Bf16v4(uint64_t(pc.comp)).data[ko + 2u];
+                const f16vec4 r3 = Bf16v4(uint64_t(pc.comp)).data[ko + 3u];
+                row[0] = float(r0.x); row[1] = float(r0.y);
+                row[2] = float(r0.z); row[3] = float(r0.w);
+                row[4] = float(r1.x); row[5] = float(r1.y);
+                row[6] = float(r1.z); row[7] = float(r1.w);
+                row[8] = float(r2.x); row[9] = float(r2.y);
+                row[10] = float(r2.z); row[11] = float(r2.w);
+                row[12] = float(r3.x); row[13] = float(r3.y);
+                row[14] = float(r3.z); row[15] = float(r3.w);
+            } else {
+                const vec4 r0 = Bf32v4(uint64_t(pc.comp32)).data[ko + 0u];
+                const vec4 r1 = Bf32v4(uint64_t(pc.comp32)).data[ko + 1u];
+                const vec4 r2 = Bf32v4(uint64_t(pc.comp32)).data[ko + 2u];
+                const vec4 r3 = Bf32v4(uint64_t(pc.comp32)).data[ko + 3u];
+                row[0] = f16r(r0.x); row[1] = f16r(r0.y);
+                row[2] = f16r(r0.z); row[3] = f16r(r0.w);
+                row[4] = f16r(r1.x); row[5] = f16r(r1.y);
+                row[6] = f16r(r1.z); row[7] = f16r(r1.w);
+                row[8] = f16r(r2.x); row[9] = f16r(r2.y);
+                row[10] = f16r(r2.z); row[11] = f16r(r2.w);
+                row[12] = f16r(r3.x); row[13] = f16r(r3.y);
+                row[14] = f16r(r3.z); row[15] = f16r(r3.w);
+            }
+
+            float score[2];
+            float vs[2];
+            #pragma unroll
+            for (uint qq = 0u; qq < 2u; qq++) {
+                const uint qrow = q0 + qq;
+                if (qrow >= pc.n_q) continue;
+                float sc = NEG_INF;
+                if (c < comp_hi[qq]) {
+                    float dot = 0.0f;
+                    for (uint i = 0u; i < 16u; i++)
+                        dot += q16[qq][i] * row[i];
+                    dot = subgroupAdd(dot);
+                    sc = dot * pc.scale;
+                    if (use_cmask)
+                        sc += f16r(pc.cmask.v[qrow * pc.n_comp + c]);
+                }
+                score[qq] = sc;
+                const float m2 = max(M[qq], sc);
+                const float ms = exp(M[qq] - m2);
+                vs[qq] = exp(sc - m2);
+                S[qq] = S[qq] * ms + vs[qq];
+                for (uint i = 0u; i < 16u; i++) O[qq][i] *= ms;
+                M[qq] = m2;
+            }
+
+            const uint vo = (c * hd) / 4u + l * 4u;
+            if ((pc.flags & 8u) != 0u) {
+                const f16vec4 r0 = Bf16v4(uint64_t(pc.comp)).data[vo + 0u];
+                const f16vec4 r1 = Bf16v4(uint64_t(pc.comp)).data[vo + 1u];
+                const f16vec4 r2 = Bf16v4(uint64_t(pc.comp)).data[vo + 2u];
+                const f16vec4 r3 = Bf16v4(uint64_t(pc.comp)).data[vo + 3u];
+                row[0] = float(r0.x); row[1] = float(r0.y);
+                row[2] = float(r0.z); row[3] = float(r0.w);
+                row[4] = float(r1.x); row[5] = float(r1.y);
+                row[6] = float(r1.z); row[7] = float(r1.w);
+                row[8] = float(r2.x); row[9] = float(r2.y);
+                row[10] = float(r2.z); row[11] = float(r2.w);
+                row[12] = float(r3.x); row[13] = float(r3.y);
+                row[14] = float(r3.z); row[15] = float(r3.w);
+            } else {
+                const vec4 r0 = Bf32v4(uint64_t(pc.comp32)).data[vo + 0u];
+                const vec4 r1 = Bf32v4(uint64_t(pc.comp32)).data[vo + 1u];
+                const vec4 r2 = Bf32v4(uint64_t(pc.comp32)).data[vo + 2u];
+                const vec4 r3 = Bf32v4(uint64_t(pc.comp32)).data[vo + 3u];
+                row[0] = f16r(r0.x); row[1] = f16r(r0.y);
+                row[2] = f16r(r0.z); row[3] = f16r(r0.w);
+                row[4] = f16r(r1.x); row[5] = f16r(r1.y);
+                row[6] = f16r(r1.z); row[7] = f16r(r1.w);
+                row[8] = f16r(r2.x); row[9] = f16r(r2.y);
+                row[10] = f16r(r2.z); row[11] = f16r(r2.w);
+                row[12] = f16r(r3.x); row[13] = f16r(r3.y);
+                row[14] = f16r(r3.z); row[15] = f16r(r3.w);
+            }
+            #pragma unroll
+            for (uint qq = 0u; qq < 2u; qq++) {
+                const uint qrow = q0 + qq;
+                if (qrow >= pc.n_q) continue;
+                if (score[qq] <= -1.0e30f) continue;
+                for (uint i = 0u; i < 16u; i++)
+                    O[qq][i] += vs[qq] * row[i];
+            }
+        }
+    } else {
+        /* topk: cada query percorre seus IDs ascendentes (sem
+         * compartilhar a linha K/V entre as duas queries). */
+        Bi32 tk = Bi32(uint64_t(pc.cmask));
+        #pragma unroll
+        for (uint qq = 0u; qq < 2u; qq++) {
+            const uint qrow = q0 + qq;
+            if (qrow >= pc.n_q) continue;
+            for (uint j = 0u; j < pc.ratio; j++) {
+                const int id = tk.v[qrow * pc.ratio + j];
+                if (id < 0 || uint(id) >= pc.n_comp) continue;
+                const uint c = uint(id);
+                float row[16];
+                const uint ko = (c * hd) / 4u + l * 4u;
+                if ((pc.flags & 8u) != 0u) {
+                    const f16vec4 r0 = Bf16v4(uint64_t(pc.comp)).data[ko + 0u];
+                    const f16vec4 r1 = Bf16v4(uint64_t(pc.comp)).data[ko + 1u];
+                    const f16vec4 r2 = Bf16v4(uint64_t(pc.comp)).data[ko + 2u];
+                    const f16vec4 r3 = Bf16v4(uint64_t(pc.comp)).data[ko + 3u];
+                    row[0] = float(r0.x); row[1] = float(r0.y);
+                    row[2] = float(r0.z); row[3] = float(r0.w);
+                    row[4] = float(r1.x); row[5] = float(r1.y);
+                    row[6] = float(r1.z); row[7] = float(r1.w);
+                    row[8] = float(r2.x); row[9] = float(r2.y);
+                    row[10] = float(r2.z); row[11] = float(r2.w);
+                    row[12] = float(r3.x); row[13] = float(r3.y);
+                    row[14] = float(r3.z); row[15] = float(r3.w);
+                } else {
+                    const vec4 r0 = Bf32v4(uint64_t(pc.comp32)).data[ko + 0u];
+                    const vec4 r1 = Bf32v4(uint64_t(pc.comp32)).data[ko + 1u];
+                    const vec4 r2 = Bf32v4(uint64_t(pc.comp32)).data[ko + 2u];
+                    const vec4 r3 = Bf32v4(uint64_t(pc.comp32)).data[ko + 3u];
+                    row[0] = f16r(r0.x); row[1] = f16r(r0.y);
+                    row[2] = f16r(r0.z); row[3] = f16r(r0.w);
+                    row[4] = f16r(r1.x); row[5] = f16r(r1.y);
+                    row[6] = f16r(r1.z); row[7] = f16r(r1.w);
+                    row[8] = f16r(r2.x); row[9] = f16r(r2.y);
+                    row[10] = f16r(r2.z); row[11] = f16r(r2.w);
+                    row[12] = f16r(r3.x); row[13] = f16r(r3.y);
+                    row[14] = f16r(r3.z); row[15] = f16r(r3.w);
+                }
+                float dot = 0.0f;
+                for (uint i = 0u; i < 16u; i++)
+                    dot += q16[qq][i] * row[i];
+                dot = subgroupAdd(dot);
+                const float sc = dot * pc.scale;
+                const float m2 = max(M[qq], sc);
+                const float ms = exp(M[qq] - m2);
+                const float vsq = exp(sc - m2);
+                S[qq] = S[qq] * ms + vsq;
+                for (uint i = 0u; i < 16u; i++) O[qq][i] *= ms;
+                M[qq] = m2;
+
+                const uint vo = (c * hd) / 4u + l * 4u;
+                if ((pc.flags & 8u) != 0u) {
+                    const f16vec4 r0 = Bf16v4(uint64_t(pc.comp)).data[vo + 0u];
+                    const f16vec4 r1 = Bf16v4(uint64_t(pc.comp)).data[vo + 1u];
+                    const f16vec4 r2 = Bf16v4(uint64_t(pc.comp)).data[vo + 2u];
+                    const f16vec4 r3 = Bf16v4(uint64_t(pc.comp)).data[vo + 3u];
+                    row[0] = float(r0.x); row[1] = float(r0.y);
+                    row[2] = float(r0.z); row[3] = float(r0.w);
+                    row[4] = float(r1.x); row[5] = float(r1.y);
+                    row[6] = float(r1.z); row[7] = float(r1.w);
+                    row[8] = float(r2.x); row[9] = float(r2.y);
+                    row[10] = float(r2.z); row[11] = float(r2.w);
+                    row[12] = float(r3.x); row[13] = float(r3.y);
+                    row[14] = float(r3.z); row[15] = float(r3.w);
+                } else {
+                    const vec4 r0 = Bf32v4(uint64_t(pc.comp32)).data[vo + 0u];
+                    const vec4 r1 = Bf32v4(uint64_t(pc.comp32)).data[vo + 1u];
+                    const vec4 r2 = Bf32v4(uint64_t(pc.comp32)).data[vo + 2u];
+                    const vec4 r3 = Bf32v4(uint64_t(pc.comp32)).data[vo + 3u];
+                    row[0] = f16r(r0.x); row[1] = f16r(r0.y);
+                    row[2] = f16r(r0.z); row[3] = f16r(r0.w);
+                    row[4] = f16r(r1.x); row[5] = f16r(r1.y);
+                    row[6] = f16r(r1.z); row[7] = f16r(r1.w);
+                    row[8] = f16r(r2.x); row[9] = f16r(r2.y);
+                    row[10] = f16r(r2.z); row[11] = f16r(r2.w);
+                    row[12] = f16r(r3.x); row[13] = f16r(r3.y);
+                    row[14] = f16r(r3.z); row[15] = f16r(r3.w);
+                }
+                if (sc > -1.0e30f)
+                    for (uint i = 0u; i < 16u; i++)
+                        O[qq][i] += vsq * row[i];
+            }
+        }
+    }
+
+    /* virtual sink score (zero V contribution), per query — the sink is
+     * per-head, identical for both queries of the warp. */
+    {
+        const float s = l == 0u ? pc.sinks.v[head] : NEG_FLT_HALF;
+        const float sink = subgroupMax(s);
+        #pragma unroll
+        for (uint qq = 0u; qq < 2u; qq++) {
+            const uint qrow = q0 + qq;
+            if (qrow >= pc.n_q) continue;
+            const float m2 = max(M[qq], sink);
+            const float ms = exp(M[qq] - m2);
+            const float vsn = exp(sink - m2);
+            S[qq] = S[qq] * ms + vsn;
+            for (uint i = 0u; i < 16u; i++) O[qq][i] *= ms;
+            M[qq] = m2;
+        }
+    }
+
+    #pragma unroll
+    for (uint qq = 0u; qq < 2u; qq++) {
+        const uint qrow = q0 + qq;
+        if (qrow >= pc.n_q) continue;
+        const uint qbase = (qrow * pc.n_head + head) * hd;
+        const float inv = S[qq] == 0.0f ? 0.0f : 1.0f / S[qq];
+        for (uint i = 0u; i < 16u; i++)
+            pc.dst.v[qbase + l * 16u + i] = O[qq][i] * inv;
+    }
+}

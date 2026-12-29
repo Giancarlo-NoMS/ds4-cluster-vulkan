@@ -1,0 +1,181 @@
+// vk_moe_pair_swiglu_ls.comp — OT-5.2 routed-expert IQ2_XXS gate/up pair
+// matvec with the token's x staged in LDS (the prefill MoE pair re-read
+// the token's x 3072x per token: 50 GB/layer of the 51.5 GB total —
+// measured 460 ms/layer in the real prefill vs ~12 ms of weight
+// traffic).
+//
+// Workgroup = 1 token x n_expert slots x 256 rows (grid (ne0/256,
+// n_tokens, 1), 256 threads = 8 wave32; waves >= n_expert idle).
+// Phase 1: the token's x row (ne00 floats, <= 16 KB) is staged into
+// LDS with a plain [c*32 + lane] layout (thread i reads
+// x[tok*ne00 + i], i += 256). Phase 2: wave w owns slot w and rows
+// [rb*256, rb*256+256) (64 iterations of NR0=4 rows).
+//
+// LANE MAPPING CHANGE (LDS bank-conflict fix): lane l owns VALUE l of
+// every 32-value chunk. x_lds[c*32 + l] is consecutive across lanes
+// (no 32-way bank conflict; the baseline's chunk-per-lane mapping
+// reads stride 128 B = 32-way conflict on every LDS access). The
+// per-lane accumulation order changes (d*qs*x per element vs
+// d*sum(qs*x) then subgroupAdd) — NOT bit-exact vs the baseline, well
+// within the MoE 2e-3 harness tolerance (plan.md §7.2 #25). The
+// subgroupAdd tree still reduces the same 32 per-lane partials.
+//
+// Numerics: fp32 accumulators, same IQ2S_GRID/KSIGNS LUTs, same
+// SwiGLU tail with clamp and route weight.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_NV_explicit_typecast : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "iq2_tables.inc"
+
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefI32 { int v[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    uint64_t gate_base; // device address VALUE of expert 0's gate rows
+    uint64_t up_base;   // device address VALUE of expert 0's up rows
+    RefF32 x;           // f32 [n_tokens][expert_in_dim]
+    uint64_t x_raw;     // raw address of x (unused; layout compat)
+    RefF32W dst_gate;   // f32 [n_tokens][n_expert][expert_mid_dim]
+    RefF32W dst_up;     // f32 [n_tokens][n_expert][expert_mid_dim]
+    RefF32W dst_mid;    // f32 [n_tokens][n_expert][expert_mid_dim]
+    RefF32 weights;     // f32 [n_tokens][n_expert] route weights
+    RefI32 selected;    // i32 [n_tokens][n_expert] expert ids
+    uint ne00;          // expert_in_dim (4096)
+    uint ne0;           // expert_mid_dim (2048)
+    uint ne00_tok;      // expert_in_dim * 4 (x token stride, bytes)
+    uint nb01;          // gate row bytes (66 * ne00/256)
+    uint nb02;          // gate expert bytes (expert stride)
+    uint ne02;          // n_total_expert (id bounds)
+    float clamp;
+    uint n_expert;
+    int tp_base;    /* TP-EP: first owned expert id (0 when world<2) */
+    int tp_count;   /* TP-EP: owned expert count (0 = no split) */
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+shared float x_lds[4096];   /* token x row (ne00 <= 4096, host-guarded) */
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = tid & 31u;
+    const uint w = tid >> 5u;              /* wave = expert slot */
+    const uint token = gl_WorkGroupID.y;
+    const uint rb = gl_WorkGroupID.x;      /* 256-row block */
+
+    /* Phase 1: stage the token's x into LDS (coalesced writes). */
+    for (uint i = tid; i < pc.ne00; i += 256u)
+        x_lds[i] = pc.x.v[token * (pc.ne00_tok >> 2u) + i];
+    barrier();
+
+    if (w >= pc.n_expert) return;
+    const uint slot = w;
+    const uint addr_idx = token * pc.n_expert + slot;
+    const int exp_id = pc.selected.v[addr_idx];
+    if (exp_id < 0 || uint(exp_id) >= pc.ne02) return;
+    uint expo = uint(exp_id);
+    if (pc.tp_count > 0) {
+        /* TP-EP ownership: only the resident contiguous range is mapped
+         * at the base pointers; non-owned experts are the peer's. */
+        if (expo < uint(pc.tp_base) || expo >= uint(pc.tp_base + pc.tp_count)) return;
+        expo -= uint(pc.tp_base);
+    }
+    const uint64_t eoff = uint64_t(expo) * pc.nb02;
+    const uint64_t goff = pc.gate_base + eoff +
+                          (uint64_t)(rb * 256u) * pc.nb01;
+    const uint64_t uoff = pc.up_base + eoff +
+                          (uint64_t)(rb * 256u) * pc.nb01;
+
+    const uint n_blocks = pc.ne00 / 32u;   /* blocks per row (128) */
+
+    const uint out_base = (token * pc.n_expert + slot) * pc.ne0;
+    const float route_w = pc.weights.v[addr_idx];
+
+    /* 64 iterations of NR0=4 rows; lane l owns value l of every chunk. */
+    for (uint row4 = 0u; row4 < 64u; row4++) {
+        float acc[8];
+        for (uint i = 0u; i < 8u; i++) acc[i] = 0.0f;
+        const uint64_t gb = goff + (uint64_t)row4 * 4u * pc.nb01;
+        const uint64_t ub = uoff + (uint64_t)row4 * 4u * pc.nb01;
+
+        for (uint c = 0u; c < n_blocks; c++) {
+            const float yl = x_lds[c * 32u + lane];
+            const uint ibl = c / 8u;         /* block within the row */
+            const uint ib = c % 8u;          /* chunk within the block */
+            const uint qb = 2u + 8u * ib;    /* u16 offset of the 4 u16s */
+            const uint64_t off = (uint64_t)ibl * 66u;
+            const uint byte_idx = lane >> 3u;      /* 0..3 */
+            const uint sub = lane & 7u;            /* 0..7 */
+            #pragma unroll
+            for (uint rr = 0u; rr < 4u; rr++) {
+                const uint64_t gbr = gb + (uint64_t)rr * pc.nb01 + off;
+                const uint64_t ubr = ub + (uint64_t)rr * pc.nb01 + off;
+                RefU16 qg = RefU16(gbr + qb);
+                RefU16 qu = RefU16(ubr + qb);
+                RefU16 dg_ref = RefU16(gbr);
+                RefU16 du_ref = RefU16(ubr);
+                const uint aux32g = (uint(qg.v[2])) | (uint(qg.v[3]) << 16u);
+                const uint aux32u = (uint(qu.v[2])) | (uint(qu.v[3]) << 16u);
+                const float dg =
+                    float(unpackFloat2x16(uint(dg_ref.v[0])).x) *
+                    (0.5f + float(aux32g >> 28u));
+                const float du =
+                    float(unpackFloat2x16(uint(du_ref.v[0])).x) *
+                    (0.5f + float(aux32u >> 28u));
+                const uint gbyte = (byte_idx == 0u) ? (uint(qg.v[0]) & 0xffu) :
+                                   (byte_idx == 1u) ? (uint(qg.v[0]) >> 8u) :
+                                   (byte_idx == 2u) ? (uint(qg.v[1]) & 0xffu) :
+                                                      (uint(qg.v[1]) >> 8u);
+                const uint ubyte = (byte_idx == 0u) ? (uint(qu.v[0]) & 0xffu) :
+                                   (byte_idx == 1u) ? (uint(qu.v[0]) >> 8u) :
+                                   (byte_idx == 2u) ? (uint(qu.v[1]) & 0xffu) :
+                                                      (uint(qu.v[1]) >> 8u);
+                const uint sg = IQ2S_KSIGNS[(aux32g >> (7u * byte_idx)) &
+                                            127u];
+                const uint su = IQ2S_KSIGNS[(aux32u >> (7u * byte_idx)) &
+                                            127u];
+                const uint64_t gr = IQ2S_GRID[gbyte];
+                const uint64_t gru = IQ2S_GRID[ubyte];
+                const int gv = int((gr >> (8u * sub)) & 0xffu);
+                const int uv = int((gru >> (8u * sub)) & 0xffu);
+                const uint mask = 1u << sub;
+                const float gv_s = float(gv) *
+                    ((sg & mask) != 0u ? -1.0f : 1.0f);
+                const float uv_s = float(uv) *
+                    ((su & mask) != 0u ? -1.0f : 1.0f);
+                acc[rr] += dg * gv_s * yl;
+                acc[4u + rr] += du * uv_s * yl;
+            }
+        }
+
+        #pragma unroll
+        for (uint rr = 0u; rr < 4u; rr++) {
+            const float g = subgroupAdd(acc[rr]);
+            const float u = subgroupAdd(acc[4u + rr]);
+            if (lane == 0u) {
+                const uint r = rb * 256u + row4 * 4u + rr;
+                pc.dst_gate.v[out_base + r] = g * 0.25f;
+                pc.dst_up.v[out_base + r] = u * 0.25f;
+                float gv = g * 0.25f;
+                float uv = u * 0.25f;
+                if (pc.clamp > 1.0e-6f) {
+                    gv = min(gv, pc.clamp);
+                    uv = clamp(uv, -pc.clamp, pc.clamp);
+                }
+                const float silu = gv / (1.0f + exp(-gv));
+                pc.dst_mid.v[out_base + r] = silu * uv * route_w;
+            }
+        }
+    }
+}

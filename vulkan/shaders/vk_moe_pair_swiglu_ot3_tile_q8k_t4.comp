@@ -1,0 +1,244 @@
+// vk_moe_pair_swiglu_ot3_tile_q8k_t4.comp — PROTOTYPE (TILE_M=4) (measurement only):
+// token-tiled IQ2_XXS gate/up pair with Q8_K activations and integer
+// dotPacked4x8 arithmetic.
+//
+// Same tile geometry (TILE_M=2, NR0=8, 64 threads = 2 wave32), same
+// entry/offset/tile descriptors and same push-constant layout as
+// vk_moe_pair_swiglu_ot3_tile.comp, so the microbench can reuse the
+// descriptor build. The math is the GPU mirror of the CPU contract
+// ds4_vec_dot_iq2_xxs_q8_K(): per 256-block bsum = sum over the 8
+// 32-groups of (signed-grid dot int8 q8) * (2*scale+1); each block's
+// float d = f16(w.d) * y.d is applied after the exact integer reduction
+// and the final row result scales by 0.125 (the 0.25 output factor below
+// matches the dense pair's epilogue).
+//
+// Lane mapping for the block-exact reduction: with lane = 8*c + g,
+// cluster c in {0..3} owns 256-block (4*k + c) and g in {0..7} owns the
+// 32-group inside it, so subgroupClusteredAdd(x, 8) yields exactly the
+// integer group-sum of one 256-block before any float scale is applied —
+// the same discipline as vk_matvec_iq2_xs_q8_k_pair_rows4.comp.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_NV_explicit_typecast : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "iq2_tables.inc"
+
+layout(buffer_reference, std430) readonly buffer RefU8 { uint8_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+/* 128 B push constants. Same byte layout as the FP32 tile kernel
+ * (pair_tile_args_t); x carries the Q8_K block base address. */
+layout(push_constant, std430) uniform PC {
+    uint64_t gate_base; /* device address VALUE of expert 0's gate rows */
+    uint64_t up_base;   /* device address VALUE of expert 0's up rows */
+    uint64_t xq_addr;   /* Q8_K blocks [n_tokens][ne00/256], 292 B each */
+    uint64_t x_raw;     /* unused (layout parity) */
+    RefF32W dst_gate;
+    RefF32W dst_up;
+    RefF32W dst_mid;
+    RefU32 entries;
+    RefU32 offsets;
+    RefU32 tile_expert;
+    RefU32 tile_entry0;
+    RefU32 tile_count;
+    uint ne00;
+    uint ne0;
+    uint ne00_tok;      /* t4: store_gate_up (1 = grava gate/up de diag) */
+    uint nb01;
+    uint nb02;
+    float clamp;
+    uint n_expert;
+    uint n_owned;
+} pc;
+
+#define TILE_M 4u
+#define NR0 8u
+#define Q8K_BLOCK 292u
+#define Q8K_QS    4u
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+/* Pack 4 bytes of an IQ2 grid entry as signed int8, negated per mask bit. */
+uint iq2_pack_signed(uint gword, uint mask, uint bit_base) {
+    uint p = 0u;
+    for (uint k = 0u; k < 4u; ++k) {
+        int b = int((gword >> (8u * k)) & 255u);
+        if ((mask & (1u << (bit_base + k))) != 0u) b = -b;
+        p |= (uint(b) & 255u) << (8u * k);
+    }
+    return p;
+}
+
+void main() {
+    const uint tile_id = gl_WorkGroupID.y;
+    if (tile_id >= pc.tile_count.v[0]) return;
+    const uint r0 = gl_WorkGroupID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sg = gl_SubgroupID;
+
+    const uint first_row = (r0 * 2u + sg) * NR0;
+
+    const uint expo = pc.tile_expert.v[tile_id];
+    const uint e0 = pc.tile_entry0.v[tile_id];
+    const uint e1 = pc.offsets.v[expo + 1u];
+    const uint m = min(TILE_M, e1 - e0);
+
+    uint tok[TILE_M];
+    uint slot[TILE_M];
+    float rw[TILE_M];
+    #pragma unroll
+    for (uint t = 0u; t < TILE_M; t++) {
+        tok[t] = 0u; slot[t] = 0u; rw[t] = 0.0f;
+        if (t < m) {
+            tok[t] = pc.entries.v[(e0 + t) * 4u + 0u];
+            slot[t] = pc.entries.v[(e0 + t) * 4u + 1u];
+            rw[t] = uintBitsToFloat(pc.entries.v[(e0 + t) * 4u + 3u]);
+        }
+    }
+
+    const uint nb = pc.ne00 / 256u;         /* 256-blocks per row */
+    const uint x_tok_stride = nb * Q8K_BLOCK;
+    const uint c = lane >> 3u;              /* block cluster 0..3 */
+    const uint g = lane & 7u;               /* 32-group inside the block */
+
+    const uint64_t eoff = uint64_t(expo) * pc.nb02;
+    const uint64_t goff = pc.gate_base + eoff +
+                          (uint64_t)first_row * pc.nb01;
+    const uint64_t uoff = pc.up_base + eoff +
+                          (uint64_t)first_row * pc.nb01;
+
+    RefU32 xq = RefU32(pc.xq_addr);
+
+    float sumg[TILE_M][NR0];
+    float sumu[TILE_M][NR0];
+    #pragma unroll
+    for (uint t = 0u; t < TILE_M; t++)
+        for (uint r = 0u; r < NR0; r++) { sumg[t][r] = 0.0f; sumu[t][r] = 0.0f; }
+
+    /* 4 blocks per iteration; nb is a multiple of 4 for every real shape. */
+    for (uint k = 0u; k < nb / 4u; ++k) {
+        const uint blk = 4u * k + c;
+
+        /* activation block for this 256-block, per tile token */
+        uint xw[TILE_M][8];
+        float xd[TILE_M];
+        #pragma unroll
+        for (uint t = 0u; t < TILE_M; t++) {
+            const uint64_t ab = uint64_t(tok[t]) * x_tok_stride +
+                                uint64_t(blk) * Q8K_BLOCK;
+            xd[t] = uintBitsToFloat(xq.v[uint(ab >> 2ul)]);
+            const uint qbase = uint((ab + Q8K_QS) >> 2ul) + 8u * g;
+            #pragma unroll
+            for (uint i = 0u; i < 8u; ++i) xw[t][i] = xq.v[qbase + i];
+        }
+
+        #pragma unroll
+        for (uint row = 0u; row < NR0; ++row) {
+            if (first_row + row >= pc.ne0) continue;
+            const uint64_t gb = goff + uint64_t(blk) * 66u +
+                                uint64_t(row) * pc.nb01;
+            const uint64_t ub = uoff + uint64_t(blk) * 66u +
+                                uint64_t(row) * pc.nb01;
+
+            RefU16 qg = RefU16(gb + 2u + 8u * g);
+            RefU16 qu = RefU16(ub + 2u + 8u * g);
+            RefU16 dg_ref = RefU16(gb);
+            RefU16 du_ref = RefU16(ub);
+
+            const uint auxg = uint(qg.v[2]) | (uint(qg.v[3]) << 16u);
+            const uint auxu = uint(qu.v[2]) | (uint(qu.v[3]) << 16u);
+            const float dwg = float(unpackFloat2x16(uint(dg_ref.v[0])).x);
+            const float dwu = float(unpackFloat2x16(uint(du_ref.v[0])).x);
+            const uint lsg = 2u * (auxg >> 28u) + 1u;
+            const uint lsu = 2u * (auxu >> 28u) + 1u;
+
+            const uint gg0 = uint(qg.v[0]);
+            const uint gg1 = uint(qg.v[1]);
+            const uint gu0 = uint(qu.v[0]);
+            const uint gu1 = uint(qu.v[1]);
+            uint gidx[4];
+            uint uidx[4];
+            gidx[0] = gg0 & 0xffu; gidx[1] = gg0 >> 8u;
+            gidx[2] = gg1 & 0xffu; gidx[3] = gg1 >> 8u;
+            uidx[0] = gu0 & 0xffu; uidx[1] = gu0 >> 8u;
+            uidx[2] = gu1 & 0xffu; uidx[3] = gu1 >> 8u;
+
+            int accg[TILE_M];
+            int accu[TILE_M];
+            #pragma unroll
+            for (uint t = 0u; t < TILE_M; t++) { accg[t] = 0; accu[t] = 0; }
+
+            #pragma unroll
+            for (uint l = 0u; l < 4u; ++l) {
+                const uint mg = IQ2S_KSIGNS[(auxg >> (7u * l)) & 127u];
+                const uint mu = IQ2S_KSIGNS[(auxu >> (7u * l)) & 127u];
+                const uint64_t gre = IQ2S_GRID[gidx[l]];
+                const uint64_t ure = IQ2S_GRID[uidx[l]];
+                const uint pg0 = iq2_pack_signed(uint(gre), mg, 0u);
+                const uint pg1 = iq2_pack_signed(uint(gre >> 32u), mg, 4u);
+                const uint pu0 = iq2_pack_signed(uint(ure), mu, 0u);
+                const uint pu1 = iq2_pack_signed(uint(ure >> 32u), mu, 4u);
+                #pragma unroll
+                for (uint t = 0u; t < TILE_M; t++) {
+                    accg[t] += (dotPacked4x8EXT(int(pg0), int(xw[t][2u * l])) +
+                                dotPacked4x8EXT(int(pg1), int(xw[t][2u * l + 1u]))) *
+                               int(lsg);
+                    accu[t] += (dotPacked4x8EXT(int(pu0), int(xw[t][2u * l])) +
+                                dotPacked4x8EXT(int(pu1), int(xw[t][2u * l + 1u]))) *
+                               int(lsu);
+                }
+            }
+
+            #pragma unroll
+            for (uint t = 0u; t < TILE_M; t++) {
+                const int bsg = subgroupClusteredAdd(accg[t], 8u);
+                const int bsu = subgroupClusteredAdd(accu[t], 8u);
+                if (g == 0u) {
+                    sumg[t][row] += (dwg * xd[t]) * float(bsg);
+                    sumu[t][row] += (dwu * xd[t]) * float(bsu);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint t = 0u; t < TILE_M; t++) {
+        if (t >= m) continue;
+        const uint out_base = (tok[t] * pc.n_expert + slot[t]) * pc.ne0;
+        #pragma unroll
+        for (uint row = 0u; row < NR0; row++) {
+            if (first_row + row >= pc.ne0) continue;
+            const float gsum = subgroupAdd(sumg[t][row]);
+            const float usum = subgroupAdd(sumu[t][row]);
+            if (lane == 0u) {
+                if (pc.ne00_tok != 0u) {
+                    pc.dst_gate.v[out_base + first_row + row] = gsum * 0.125f;
+                    pc.dst_up.v[out_base + first_row + row] = usum * 0.125f;
+                }
+
+                float gv = gsum * 0.125f;
+                float uv = usum * 0.125f;
+                if (pc.clamp > 1.0e-6f) {
+                    gv = min(gv, pc.clamp);
+                    uv = clamp(uv, -pc.clamp, pc.clamp);
+                }
+                const float silu = gv / (1.0f + exp(-gv));
+                pc.dst_mid.v[out_base + first_row + row] =
+                    silu * uv * rw[t];
+            }
+        }
+    }
+}

@@ -1,0 +1,117 @@
+// vk_matvec_q8_0_dual.comp — fused Q+indexer-Q projection (plan_prefill.md).
+//
+// attn_q_b (out_dim 4096) and indexer.attn_q_b (out_dim 8192) consume the
+// SAME normalized low-rank activation (qr_norm, in_dim 1536). The engine
+// issues them as two separate Q8_0 matvec dispatches; this kernel stacks
+// both outputs in ONE dispatch so the x activation is streamed once and
+// one launch/barrier is saved per layer per chunk.
+//
+// Geometry: identical to vk_matvec_q8_0.comp LOAD_MODE=0 (scalar i8 qs),
+// one wave32 per (stacked output row, token):
+//   lane/4 = block group (8 blocks per wave iteration)
+//   lane%4 = 4-value slice within a block
+//   reduction: single subgroupAdd at the end (no LDS).
+// Stacked row space: s < ne01_0 -> dst0[s]; else dst1[s - ne01_0].
+//
+// Per output row the accumulation order is BIT-EXACT vs the baseline
+// kernel: same blocks in the same order, same 8-value slices, same
+// f16(d) scaling, same subgroupAdd tree.
+//
+// The uvec4 window qs variant (DS4_VK_Q8_LOAD_MODE=1) is NOT implemented
+// here: the dual path always uses the scalar loads (parity-first; the
+// window mode can be ported later behind a spec constant if the A/B
+// justifies it).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_NV_explicit_typecast : require
+
+struct block_q8_0 {
+    uint16_t d;      // f16 scale bits (2 bytes)
+    int8_t   qs[32]; // 32 int8 weights
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ8Blocks {
+    block_q8_0 blocks[];
+};
+
+layout(buffer_reference, std430) readonly buffer RefF32v4 {
+    vec4 data[];
+};
+
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefQ8Blocks w0;   // 8 B: attn_q_b weight blocks
+    RefF32v4    x;    // 8 B: shared input activation (qr_norm)
+    RefF32Out   dst0; // 8 B: Q output
+    RefQ8Blocks w1;   // 8 B: indexer_attn_q_b weight blocks
+    RefF32Out   dst1; // 8 B: indexer_q output
+    uint ne00;        // in_dim (multiple of 32, shared)
+    uint ne01_0;      // out0_dim (attn_q_b rows)
+    uint ne01_1;      // out1_dim (indexer_attn_q_b rows)
+    uint n_tok;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint ix = lane / 4u;   // 0..7 block groups
+    const uint il = lane % 4u;   // 0..3 lanes within a group
+    const uint srow = gl_WorkGroupID.x;
+    const uint tok = gl_WorkGroupID.y;
+
+    if (tok >= pc.n_tok) return;
+
+    /* Stacked -> (output, row) mapping. */
+    const bool is_out0 = srow < pc.ne01_0;
+    const uint row = is_out0 ? srow : srow - pc.ne01_0;
+    if (!is_out0 && row >= pc.ne01_1) return;
+
+    const uint nb = pc.ne00 / 32u;
+    RefQ8Blocks w = is_out0 ? pc.w0 : pc.w1;
+    const uint row_blocks = row * nb;
+    const uint xrow = tok * pc.ne00;
+
+    /* Identical body to vk_matvec_q8_0.comp LOAD_MODE=0. */
+    float sumf = 0.0f;
+    for (uint ib = ix; ib < nb; ib += 8u) {
+        const uint e0 = xrow + ib * 32u + il * 8u;
+        const vec4 yl0 = pc.x.data[e0 / 4u];
+        const vec4 yl1 = pc.x.data[e0 / 4u + 1u];
+
+        const int q0 = int(w.blocks[row_blocks + ib].qs[il * 8u + 0u]);
+        const int q1 = int(w.blocks[row_blocks + ib].qs[il * 8u + 1u]);
+        const int q2 = int(w.blocks[row_blocks + ib].qs[il * 8u + 2u]);
+        const int q3 = int(w.blocks[row_blocks + ib].qs[il * 8u + 3u]);
+        const int q4 = int(w.blocks[row_blocks + ib].qs[il * 8u + 4u]);
+        const int q5 = int(w.blocks[row_blocks + ib].qs[il * 8u + 5u]);
+        const int q6 = int(w.blocks[row_blocks + ib].qs[il * 8u + 6u]);
+        const int q7 = int(w.blocks[row_blocks + ib].qs[il * 8u + 7u]);
+
+        float sumq = float(q0) * yl0.x + float(q1) * yl0.y +
+                     float(q2) * yl0.z + float(q3) * yl0.w +
+                     float(q4) * yl1.x + float(q5) * yl1.y +
+                     float(q6) * yl1.z + float(q7) * yl1.w;
+
+        const float d =
+            unpackFloat2x16(uint(w.blocks[row_blocks + ib].d)).x;
+        sumf += sumq * d;
+    }
+
+    const float tot = subgroupAdd(sumf);
+    if (lane == 0u) {
+        if (is_out0)
+            pc.dst0.data[tok * pc.ne01_0 + row] = tot;
+        else
+            pc.dst1.data[tok * pc.ne01_1 + row] = tot;
+    }
+}

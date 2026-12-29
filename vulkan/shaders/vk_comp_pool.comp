@@ -1,0 +1,92 @@
+// vk_comp_pool.comp — compressor softmax pool for one compressed row,
+// mirror of the Metal chain: concat_f32_dim1 (8 state rows -> contiguous)
+// + kernel_soft_max_f32_4(width=8, nth=32) + bin_fuse + sum_rows, exactly
+// as encoded by ds4_gpu_encode_dsv4_softmax_pool for n_comp == 1.
+//
+// One workgroup (32 threads, one wave32) per head_dim element:
+//   - gather the 8 (kv, score) pairs from the rolling state: rows 0..3 use
+//     the first half of the row, rows 4..7 the second half (ratio-4 window;
+//     for ratio != 4 the rows are single-plane and no offset is applied);
+//   - softmax over the 8 scores with max subtraction (Metal softmax_f32_4
+//     topology: lanes 0 and 1 own float4s, subgroup max/sum);
+//   - out[d] = sum_r kv[r] * softmax[r]  (Metal mul + sum_rows chain).
+// The gather replaces the concat/transpose with identical values; the
+// reduction order differs from Metal only in fp32 summation order
+// (tolerance-tested at 5e-4).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 st_kv;   // f32 [state_rows][width]
+    RefF32 st_sc;   // f32 [state_rows][width]
+    RefF32W dst;    // f32 [head_dim]
+    uint head_dim;
+    uint n_rows;    // 8 for ratio 4, ratio otherwise
+    uint width;     // 2*head_dim for ratio 4, head_dim otherwise
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint d = gl_WorkGroupID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    if (d >= pc.head_dim || pc.n_rows == 0u) return;
+
+    /* ratio-4 window: rows 0..3 store the first half of each row, rows
+     * 4..7 the second half (Metal concat). ratio != 4: single plane. */
+    const bool second_half = pc.width != pc.head_dim;
+
+    vec4 kv4a = vec4(0.0f), kv4b = vec4(0.0f);
+    vec4 sc4a = vec4(0.0f), sc4b = vec4(0.0f);
+    if (lane == 0u) {
+        for (uint i = 0u; i < 4u; i++) {
+            const uint col = d;
+            kv4a[i] = pc.st_kv.v[(0u + i) * pc.width + col];
+            sc4a[i] = pc.st_sc.v[(0u + i) * pc.width + col];
+        }
+    } else if (lane == 1u) {
+        for (uint i = 0u; i < 4u; i++) {
+            const uint col = d + (second_half ? pc.head_dim : 0u);
+            kv4b[i] = pc.st_kv.v[(4u + i) * pc.width + col];
+            sc4b[i] = pc.st_sc.v[(4u + i) * pc.width + col];
+        }
+    }
+
+    /* softmax over the 8 scores: max subtraction, exp, subgroup sum.
+     * Only lanes 0-1 own values (Metal: `for i00 = tid; i00 < 2; i00 += 32`),
+     * so all other lanes contribute exactly 0 to both reductions. */
+    float m0 = max(max(sc4a.x, sc4a.y), max(sc4a.z, sc4a.w));
+    float m1 = max(max(sc4b.x, sc4b.y), max(sc4b.z, sc4b.w));
+    const float max_val = subgroupMax(max(m0, m1));
+
+    vec4 e4a = vec4(0.0f);
+    vec4 e4b = vec4(0.0f);
+    if (lane == 0u) {
+        e4a = exp(sc4a - vec4(max_val));
+    } else if (lane == 1u) {
+        e4b = exp(sc4b - vec4(max_val));
+    }
+    const float sum_e = subgroupAdd(
+        (e4a.x + e4a.y + e4a.z + e4a.w) + (e4b.x + e4b.y + e4b.z + e4b.w));
+    /* I3: never-stored state (8 scores -inf) gives sum_e == 0; the CPU
+     * reference returns 0 for that case and the wide pool kernel already
+     * guards its denominator -- align this kernel. */
+    const float inv_sum = sum_e != 0.0f ? 1.0f / sum_e : 0.0f;
+
+    const float acc = subgroupAdd(
+        (kv4a.x * e4a.x + kv4a.y * e4a.y +
+         kv4a.z * e4a.z + kv4a.w * e4a.w) +
+        (kv4b.x * e4b.x + kv4b.y * e4b.y +
+         kv4b.z * e4b.z + kv4b.w * e4b.w));
+
+    if (lane == 0u) {
+        pc.dst.v[d] = acc * inv_sum;
+    }
+}

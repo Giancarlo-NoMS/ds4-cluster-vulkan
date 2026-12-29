@@ -1,0 +1,147 @@
+// vk_qwen_attention_indexed_online_gqa2.comp — exact selected-only Qwen4Exp
+// online-softmax attention with two query heads sharing one KV stream.
+//
+// This is a quarantined architectural probe.  It deliberately starts from
+// the production online recurrence, not from the old two-pass GQA2 shader:
+// each query head retains independent (m, l, O) state while the selected
+// index, K row, and V row are loaded once for the adjacent pair.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32  q;
+    RefF32  key_f32;
+    RefU32  key_f16;
+    RefF32  value_f32;
+    RefU32  value_f16;
+    RefU32  selected;
+    RefF32W dst;
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint n_selected;
+    uint key_type;       // 0 = F32, 1 = IEEE-F16, 2 = BF16
+    uint value_type;     // 0 = F32, 1 = IEEE-F16, 2 = BF16
+    float scale;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+float load_packed(RefU32 p, uint index, uint type) {
+    const uint word = p.v[index >> 1u];
+    if (type == 2u)
+        return uintBitsToFloat((word >> ((index & 1u) * 16u)) << 16u);
+    const vec2 pair = unpackHalf2x16(word);
+    return (index & 1u) == 0u ? pair.x : pair.y;
+}
+
+float load_key(uint index) {
+    return pc.key_type != 0u ? load_packed(pc.key_f16, index, pc.key_type)
+                             : pc.key_f32.v[index];
+}
+
+float load_value(uint index) {
+    return pc.value_type != 0u ? load_packed(pc.value_f16, index, pc.value_type)
+                               : pc.value_f32.v[index];
+}
+
+void main() {
+    const uint pair_id = gl_WorkGroupID.x;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint hd = pc.head_dim;
+    const uint values_per_lane = hd / 32u;
+    const uint head0 = pair_id * 2u;
+    const uint head1 = head0 + 1u;
+
+    /* The wrapper restricts this probe to the even production 24Q/2KV
+     * geometry.  Keep the guard here as well so a malformed direct dispatch
+     * cannot write a second head past the requested output. */
+    if (head1 >= pc.n_head)
+        return;
+
+    const uint qbase0 = head0 * hd;
+    const uint qbase1 = head1 * hd;
+    const uint kv_group = pc.n_head / pc.n_head_kv;
+    const uint kv_head = head0 / kv_group;
+
+    float qv0[8];
+    float qv1[8];
+    float accum0[8];
+    float accum1[8];
+    for (uint i = 0u; i < 8u; i++) {
+        qv0[i] = i < values_per_lane
+            ? pc.q.v[qbase0 + lane * 8u + i] : 0.0f;
+        qv1[i] = i < values_per_lane
+            ? pc.q.v[qbase1 + lane * 8u + i] : 0.0f;
+        accum0[i] = 0.0f;
+        accum1[i] = 0.0f;
+    }
+
+    /* Each lane keeps two independent online-softmax states.  There is no
+     * per-selected-slot score storage: the only state that crosses slots is
+     * (m0,l0,accum0) and (m1,l1,accum1). */
+    float m0 = -3.402823466e+38f;
+    float m1 = -3.402823466e+38f;
+    float l0 = 0.0f;
+    float l1 = 0.0f;
+    for (uint slot = 0u; slot < pc.n_selected; slot++) {
+        const uint cell = pc.selected.v[slot];
+        const uint base = (cell * pc.n_head_kv + kv_head) * hd;
+
+        /* One physical K fragment feeds both query-head dot products. */
+        float kval[8];
+        for (uint i = 0u; i < 8u; i++) {
+            kval[i] = i < values_per_lane
+                ? load_key(base + lane * 8u + i) : 0.0f;
+        }
+        float dot0 = 0.0f;
+        float dot1 = 0.0f;
+        for (uint i = 0u; i < 8u; i++) {
+            if (i < values_per_lane) {
+                dot0 += qv0[i] * kval[i];
+                dot1 += qv1[i] * kval[i];
+            }
+        }
+        const float score0 = subgroupAdd(dot0) * pc.scale;
+        const float score1 = subgroupAdd(dot1) * pc.scale;
+
+        /* One physical V fragment feeds both independent output updates. */
+        float vslot[8];
+        for (uint i = 0u; i < 8u; i++) {
+            vslot[i] = i < values_per_lane
+                ? load_value(base + lane * 8u + i) : 0.0f;
+        }
+
+        const float new_m0 = max(m0, score0);
+        const float new_m1 = max(m1, score1);
+        const float alpha0 = exp(m0 - new_m0);
+        const float alpha1 = exp(m1 - new_m1);
+        const float beta0 = exp(score0 - new_m0);
+        const float beta1 = exp(score1 - new_m1);
+        l0 = alpha0 * l0 + beta0;
+        l1 = alpha1 * l1 + beta1;
+        for (uint i = 0u; i < 8u; i++) {
+            if (i < values_per_lane) {
+                accum0[i] = alpha0 * accum0[i] + beta0 * vslot[i];
+                accum1[i] = alpha1 * accum1[i] + beta1 * vslot[i];
+            }
+        }
+        m0 = new_m0;
+        m1 = new_m1;
+    }
+
+    for (uint i = 0u; i < 8u; i++) {
+        if (i < values_per_lane) {
+            pc.dst.v[qbase0 + lane * 8u + i] =
+                l0 == 0.0f ? 0.0f : accum0[i] / l0;
+            pc.dst.v[qbase1 + lane * 8u + i] =
+                l1 == 0.0f ? 0.0f : accum1[i] / l1;
+        }
+    }
+}

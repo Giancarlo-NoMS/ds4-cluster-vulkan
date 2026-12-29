@@ -1,0 +1,61 @@
+// vk_rms_norm.comp — RMSNorm row kernels (plain / learned-weight).
+//
+// Mirrors Metal kernel_rms_norm_fuse_impl<float4,1|2> (metal/norm.metal):
+//   scale = 1/sqrt(mean(x^2) + eps);  out = x*scale  (F=1)
+//   out = x*scale*w                                  (F=2)
+// One wave (32 lanes) per row; reduction = single subgroupAdd (no LDS).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float data[]; };
+layout(buffer_reference, std430) buffer RefF32W { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32   x;      // f32 input (rows x n)
+    RefF32   w;      // f32 weight (n); has_w == 0 -> unused
+    RefF32W  dst;    // f32 output (rows x n)
+    uint n;          // row length
+    uint rows;       // number of rows
+    float eps;
+    uint has_w;
+    uint weight_per_row; // 0: shared w[i], 1: grouped/per-row weights
+    uint weight_row_count; // grouped rows; 0 is invalid when weight_per_row=1
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+/* rms_norm_plain / rms_norm_weight share the body; has_w selects. */
+void rms_norm_common() {
+    const uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) return;
+    const uint base = row * pc.n;
+    const uint lane = gl_LocalInvocationID.x;
+
+    float sum = 0.0f;
+    for (uint i = lane; i < pc.n; i += 32u) {
+        const float v = pc.x.data[base + i];
+        sum += v * v;
+    }
+    sum = subgroupAdd(sum);
+
+    const float scale = 1.0f / sqrt(sum / float(pc.n) + pc.eps);
+
+    for (uint i = lane; i < pc.n; i += 32u) {
+        float v = pc.x.data[base + i] * scale;
+        if (pc.has_w != 0u) {
+            const uint weight_row = pc.weight_row_count != 0u
+                ? row % pc.weight_row_count : row;
+            const uint wi = pc.weight_per_row != 0u
+                ? weight_row * pc.n + i : i;
+            v *= pc.w.data[wi];
+        }
+        pc.dst.data[base + i] = v;
+    }
+}
+
+void main() {
+    rms_norm_common();
+}

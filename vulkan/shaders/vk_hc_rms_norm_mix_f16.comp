@@ -1,0 +1,155 @@
+// vk_hc_rms_norm_mix_f16.comp — fused unweighted RMSNorm + F16 HC-mix
+// projection, mirror of Metal kernel_dsv4_hc_rms_norm_mix_f16 (the
+// non-cluster2 variant), gated by the host to n == 16384 && out_dim == 24
+// (DS4 decode HC-pre). 256 threads = 8 wave32 simdgroups.
+//
+// Phase A replicates the standalone 1024-thread rms_norm reduction tree by
+// folding 4 virtual 256-thread slices onto the 8 simdgroups (lane/simdgroup
+// mapping preserved, so every simd_sum tree is identical), with the
+// 32-slot shared combine (lane l reads slot l).
+// Phase B replicates kernel_mul_mv_f16_f32_4 (nsg=8, nr0=2): each lane
+// owns 16 consecutive elements of a 32-element block (4 half4 x float4
+// dots), fp32 accumulate, two rows per workgroup, final per-wave partials
+// through the 32-slot-per-row shared arrays. n == 16384 makes the scalar
+// tail loop empty.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 x;      // f32 [n]
+    RefU16 w;      // f16 [out_dim][n]
+    RefF32W dst;   // f32 [out_dim]
+    uint n;
+    uint out_dim;
+    float eps;
+    uint pad;
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+shared float norm_shmem[32];
+shared float mv_shmem[64];   /* 32 slots x 2 rows */
+
+void main() {
+    const uint gid = gl_WorkGroupID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sg = gl_SubgroupID;
+
+    const uint n = pc.n;
+    const uint n4 = n >> 2u;
+
+    /* ---- Phase A: exact rms_norm_f32_4 reduction tree (1024 virtual
+     * threads folded onto 256) ---- */
+    for (uint v = 0u; v < 4u; ++v) {
+        const uint vt = (sg + 8u * v) * 32u + lane;
+        float sumf = 0.0f;
+        for (uint i00 = vt; i00 < n4; i00 += 1024u) {
+            const vec4 xv = vec4(pc.x.v[4u * i00 + 0u], pc.x.v[4u * i00 + 1u],
+                                 pc.x.v[4u * i00 + 2u], pc.x.v[4u * i00 + 3u]);
+            sumf += dot(xv, xv);
+        }
+        sumf = subgroupAdd(sumf);
+        if (lane == 0u) norm_shmem[sg + 8u * v] = sumf;
+    }
+
+    barrier();
+
+    float total = norm_shmem[lane];
+    total = subgroupAdd(total);
+    const float mean = total / float(n);
+    const float scale = 1.0f / sqrt(mean + pc.eps);
+
+    /* ---- Phase B: exact mul_mv_f16_f32_4 (nsg=8, nr0=2) ---- */
+    const uint nb = n / 32u;
+    const uint r0 = gid * 2u;
+
+    const uint ix = lane / (32u / 16u);   /* [0,16) block index within wave */
+    const uint il = lane % (32u / 16u);   /* {0,1} half of the block */
+    const uint ib0 = sg * 16u + ix;
+
+    float sumf_mv0 = 0.0f;
+    float sumf_mv1 = 0.0f;
+
+    for (uint ib = ib0; ib < nb; ib += 128u) {
+        const uint e = (ib * 32u + il * 16u) / 4u;   /* float4 index */
+        vec4 yl0 = vec4(pc.x.v[4u * e + 0u], pc.x.v[4u * e + 1u],
+                        pc.x.v[4u * e + 2u], pc.x.v[4u * e + 3u]) * scale;
+        vec4 yl1 = vec4(pc.x.v[4u * e + 4u], pc.x.v[4u * e + 5u],
+                        pc.x.v[4u * e + 6u], pc.x.v[4u * e + 7u]) * scale;
+        vec4 yl2 = vec4(pc.x.v[4u * e + 8u], pc.x.v[4u * e + 9u],
+                        pc.x.v[4u * e + 10u], pc.x.v[4u * e + 11u]) * scale;
+        vec4 yl3 = vec4(pc.x.v[4u * e + 12u], pc.x.v[4u * e + 13u],
+                        pc.x.v[4u * e + 14u], pc.x.v[4u * e + 15u]) * scale;
+
+        const uint we = (r0 + 0u) * n + 4u * e;
+        const uint we1 = (r0 + 1u) * n + 4u * e;
+
+        vec4 a0 = vec4(float(unpackFloat2x16(uint(pc.w.v[we + 0u])).x),
+                       float(unpackFloat2x16(uint(pc.w.v[we + 1u])).x),
+                       float(unpackFloat2x16(uint(pc.w.v[we + 2u])).x),
+                       float(unpackFloat2x16(uint(pc.w.v[we + 3u])).x));
+        vec4 a1 = vec4(float(unpackFloat2x16(uint(pc.w.v[we + 4u])).x),
+                       float(unpackFloat2x16(uint(pc.w.v[we + 5u])).x),
+                       float(unpackFloat2x16(uint(pc.w.v[we + 6u])).x),
+                       float(unpackFloat2x16(uint(pc.w.v[we + 7u])).x));
+        vec4 a2 = vec4(float(unpackFloat2x16(uint(pc.w.v[we + 8u])).x),
+                       float(unpackFloat2x16(uint(pc.w.v[we + 9u])).x),
+                       float(unpackFloat2x16(uint(pc.w.v[we + 10u])).x),
+                       float(unpackFloat2x16(uint(pc.w.v[we + 11u])).x));
+        vec4 a3 = vec4(float(unpackFloat2x16(uint(pc.w.v[we + 12u])).x),
+                       float(unpackFloat2x16(uint(pc.w.v[we + 13u])).x),
+                       float(unpackFloat2x16(uint(pc.w.v[we + 14u])).x),
+                       float(unpackFloat2x16(uint(pc.w.v[we + 15u])).x));
+        vec4 b0 = vec4(float(unpackFloat2x16(uint(pc.w.v[we1 + 0u])).x),
+                       float(unpackFloat2x16(uint(pc.w.v[we1 + 1u])).x),
+                       float(unpackFloat2x16(uint(pc.w.v[we1 + 2u])).x),
+                       float(unpackFloat2x16(uint(pc.w.v[we1 + 3u])).x));
+        vec4 b1 = vec4(float(unpackFloat2x16(uint(pc.w.v[we1 + 4u])).x),
+                       float(unpackFloat2x16(uint(pc.w.v[we1 + 5u])).x),
+                       float(unpackFloat2x16(uint(pc.w.v[we1 + 6u])).x),
+                       float(unpackFloat2x16(uint(pc.w.v[we1 + 7u])).x));
+        vec4 b2 = vec4(float(unpackFloat2x16(uint(pc.w.v[we1 + 8u])).x),
+                       float(unpackFloat2x16(uint(pc.w.v[we1 + 9u])).x),
+                       float(unpackFloat2x16(uint(pc.w.v[we1 + 10u])).x),
+                       float(unpackFloat2x16(uint(pc.w.v[we1 + 11u])).x));
+        vec4 b3 = vec4(float(unpackFloat2x16(uint(pc.w.v[we1 + 12u])).x),
+                       float(unpackFloat2x16(uint(pc.w.v[we1 + 13u])).x),
+                       float(unpackFloat2x16(uint(pc.w.v[we1 + 14u])).x),
+                       float(unpackFloat2x16(uint(pc.w.v[we1 + 15u])).x));
+
+        sumf_mv0 += dot(a0, yl0) + dot(a1, yl1) + dot(a2, yl2) + dot(a3, yl3);
+        sumf_mv1 += dot(b0, yl0) + dot(b1, yl1) + dot(b2, yl2) + dot(b3, yl3);
+    }
+
+    /* helper_mv_reduce_and_write<2> */
+    if (sg == 0u) {
+        mv_shmem[lane] = 0.0f;
+        mv_shmem[32u + lane] = 0.0f;
+    }
+    sumf_mv0 = subgroupAdd(sumf_mv0);
+    sumf_mv1 = subgroupAdd(sumf_mv1);
+    barrier();
+    if (lane == 0u) {
+        mv_shmem[sg] = sumf_mv0;
+        mv_shmem[32u + sg] = sumf_mv1;
+    }
+    barrier();
+
+    if (r0 < pc.out_dim) {
+        const float tot0 = subgroupAdd(mv_shmem[lane]);
+        if (lane == 0u && sg == 0u) pc.dst.v[r0] = tot0;
+    }
+    if (r0 + 1u < pc.out_dim) {
+        const float tot1 = subgroupAdd(mv_shmem[32u + lane]);
+        if (lane == 0u && sg == 0u) pc.dst.v[r0 + 1u] = tot1;
+    }
+}

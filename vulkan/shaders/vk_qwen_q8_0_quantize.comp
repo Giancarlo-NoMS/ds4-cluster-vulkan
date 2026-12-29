@@ -1,0 +1,87 @@
+// vk_qwen_q8_0_quantize.comp — device-side Qwen Q8_0 activation quantizer.
+//
+// Mirrors quantize_q8_0_activation(): one 32-value block per workgroup, with
+// an F16-rounded scale stored in the canonical 34-byte Q8_0 block.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+struct block_q8_0 {
+    uint16_t d;
+    int8_t qs[32];
+};
+
+layout(buffer_reference, std430) readonly buffer RefF32 {
+    float data[];
+};
+layout(buffer_reference, std430) buffer RefQ8_0 {
+    block_q8_0 blocks[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefF32 x;
+    RefQ8_0 dst;
+    uint in_dim;
+    uint n_tok;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+shared float s_abs[32];
+
+/* Explicit RNE conversion, matching f32_to_f16() in ds4.c. */
+uint f32_to_f16_rne(float value) {
+    const uint bits = floatBitsToUint(value);
+    const uint sign = bits >> 31u;
+    const uint mant = bits & 0x007fffffu;
+    const int exp = int((bits >> 23u) & 0xffu) - 127 + 15;
+    if (exp <= 0) {
+        if (exp < -10) return sign << 15u;
+        const uint sm = mant | 0x00800000u;
+        const uint shift = uint(14 - exp);
+        uint hbits = sm >> shift;
+        const uint round_bit = (sm >> (shift - 1u)) & 1u;
+        const uint sticky = sm & ((1u << (shift - 1u)) - 1u);
+        if (round_bit != 0u && (sticky != 0u || (hbits & 1u) != 0u))
+            hbits++;
+        return (sign << 15u) | hbits;
+    }
+    if (exp >= 31) return (sign << 15u) | 0x7c00u;
+    uint hbits = (uint(exp) << 10u) | (mant >> 13u);
+    const uint round_bits = mant & 0x1fffu;
+    if (round_bits > 0x1000u ||
+        (round_bits == 0x1000u && (hbits & 1u) != 0u))
+        hbits++;
+    return (sign << 15u) | hbits;
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint block = gl_WorkGroupID.x;
+    const uint token = gl_WorkGroupID.y;
+    const uint block_count = (pc.in_dim + 31u) / 32u;
+    if (block >= block_count || token >= pc.n_tok) return;
+
+    const uint index = token * pc.in_dim + block * 32u + lane;
+    const float value = pc.x.data[index];
+    s_abs[lane] = abs(value);
+    memoryBarrierShared();
+    barrier();
+    for (uint stride = 16u; stride != 0u; stride >>= 1u) {
+        if (lane < stride)
+            s_abs[lane] = max(s_abs[lane], s_abs[lane + stride]);
+        memoryBarrierShared();
+        barrier();
+    }
+
+    const float d = s_abs[0] / 127.0f;
+    if (lane == 0u)
+        pc.dst.blocks[token * block_count + block].d =
+            uint16_t(f32_to_f16_rne(d));
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    int q = d != 0.0f ? int(roundEven(value * id)) : 0;
+    q = clamp(q, -128, 127);
+    pc.dst.blocks[token * block_count + block].qs[lane] = int8_t(q);
+}

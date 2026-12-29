@@ -1,0 +1,144 @@
+// vk_kv_fp8_store.comp — decode-side KV finalizer: fused in-place E4M3FN
+// round-trip of the non-RoPE prefix + F16-rounded raw-cache row for
+// FlashAttention.
+//
+// Mirrors Metal kernel_dsv4_kv_fp8_store_f32 exactly: one workgroup of 64
+// threads; per 64-element chunk of the non-RoPE prefix, block max |v|
+// (out-of-range lanes contribute 0) drives the power-of-two scale, values
+// clamp to ±448, round-trip through the nearest E4M3FN grid value (RNE
+// tie-break), stored back into kv AND written to raw_cache[row][off+tid]
+// as f16-rounded float (the exact half-precision the FlashAttention KV
+// buffer sees). The RoPE tail [n_nope, head_dim) is copied to raw_cache
+// f16-rounded without quantization. Bounds-checked per element (safe for
+// non-multiple-of-64 n_nope, unlike the quantize kernel).
+//
+// Reduction: 64 lanes = 2 waves; wave-local subgroupMax + 2-entry shared
+// array (bit-identical to Metal's stride-32 threadgroup tree).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(buffer_reference, std430) buffer Bf32w { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    Bf32w kv;       // f32 [head_dim], in-place FP8 round-trip prefix
+    Bf32w raw;      // f32 ring [raw_cap][head_dim], f16-rounded row
+    uint head_dim;
+    uint n_rot;
+    uint raw_row;
+    uint pad;
+} pc;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+shared float smax[2];
+
+float e4m3fn_value(int i) {
+    const int e = (i >> 3) & 0x0f;
+    const int m = i & 0x07;
+    if (e == 0) return float(m) * 0.001953125f;
+    return (1.0f + float(m) * 0.125f) * exp2(float(e - 7));
+}
+
+float e4m3fn_dequant(float x) {
+    const float sign = x < 0.0f ? -1.0f : 1.0f;
+    const float ax = min(abs(x), 448.0f);
+
+    int lo = 0;
+    int hi = 126;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) >> 1;
+        if (e4m3fn_value(mid) <= ax) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+
+    int best = lo;
+    if (best < 126) {
+        const float best_diff = abs(ax - e4m3fn_value(best));
+        const float next_diff = abs(ax - e4m3fn_value(best + 1));
+        if (next_diff < best_diff ||
+            (next_diff == best_diff && ((best + 1) & 1) == 0 && (best & 1) != 0)) {
+            best = best + 1;
+        }
+    }
+
+    return sign * e4m3fn_value(best);
+}
+
+/* f32 -> f16 rounding -> f32, matching Metal's half casts exactly (RNE).
+ * NOTE: packHalf2x16 on RADV lowers to v_cvt_pkrtz_f16_f32 (RTZ), so the
+ * rounding must be done manually: same bit algorithm as the CPU oracle. */
+float f16r(float x) {
+    uint bits = floatBitsToUint(x);
+    const uint sign = (bits >> 16) & 0x8000u;
+    const int e = int((bits >> 23) & 0xffu) - 127 + 15;
+    const uint m = bits & 0x7fffffu;
+    uint h;
+    if (((bits >> 23) & 0xffu) == 0xffu) {
+        h = sign | 0x7c00u | (m != 0u ? 0x200u : 0u); /* inf/nan */
+    } else if (e >= 0x1f) {
+        h = sign | 0x7c00u;                           /* overflow -> inf */
+    } else if (e <= 0) {
+        /* subnormal: sm = 1.m23 as 24 bits; shift = 14 - e; RNE at the
+         * last kept bit */
+        const uint sm = m | 0x800000u;
+        const int shift = 14 - e;
+        if (shift >= 25) {
+            h = sign;                                 /* 0 (r.t.e.) */
+        } else {
+            uint r = sm >> shift;
+            const uint rem = sm & ((1u << shift) - 1u);
+            const uint hbit = 1u << (shift - 1);
+            if (rem > hbit || (rem == hbit && (r & 1u) != 0u)) r++;
+            h = sign | r;
+        }
+    } else {
+        h = (uint(e) << 10) | (m >> 13);
+        const uint rem = m & 0x1fffu;
+        if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) h++;
+        h = sign | h;
+    }
+    return unpackHalf2x16(h).x;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint head_dim = pc.head_dim;
+    const uint n_rot = pc.n_rot;
+    const uint n_nope = head_dim - n_rot;
+    if (head_dim == 0u || n_rot > head_dim) return;
+
+    const uint raw_base = pc.raw_row * head_dim;
+
+    for (uint off = 0u; off < n_nope; off += 64u) {
+        const uint idx = off + tid;
+        const float v = idx < n_nope ? pc.kv.v[idx] : 0.0f;
+
+        const float wmax = subgroupMax(abs(v));
+        if (subgroupElect()) smax[gl_SubgroupID] = wmax;
+        barrier();
+
+        const float amax = max(max(smax[0], smax[1]), 1.0e-4f);
+        const float scale = exp2(ceil(log2(amax / 448.0f)));
+
+        if (idx < n_nope) {
+            const float q = e4m3fn_dequant(clamp(v / scale, -448.0f, 448.0f)) * scale;
+            pc.kv.v[idx] = q;
+            pc.raw.v[raw_base + idx] = f16r(q);
+        }
+
+        barrier(); /* smax reuse across chunks */
+    }
+
+    /* RoPE tail: raw cache gets the f16-rounded value, kv stays untouched. */
+    for (uint i = n_nope + tid; i < head_dim; i += 64u) {
+        pc.raw.v[raw_base + i] = f16r(pc.kv.v[i]);
+    }
+}

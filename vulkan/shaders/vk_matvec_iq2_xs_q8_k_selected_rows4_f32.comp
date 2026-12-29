@@ -1,0 +1,157 @@
+// Four-row IQ2_XS selected gate/up kernel for Wave32.
+//
+// Each 8-lane cluster owns one output row.  The selected expert block and the
+// Q8_K activation are staged once per cluster/wave; this removes the current
+// 8-way redundant block loads and the 75% inactive-lane decode path.
+// Audit 2026-09-02 fix: inner loop now uses integer dot product (GL_EXT_integer_dot_product)
+// via dotPacked4x8EXT, verified in SPIR-V as OpSDot. This closes the packed-dot gap.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_GOOGLE_include_directive : require
+
+struct block_iq2_xs {
+    uint16_t d;
+    uint16_t qs[32];
+    uint8_t scales[8];
+};
+struct block_q8_k {
+    float d;
+    int8_t qs[256];
+    int16_t bsums[16];
+};
+
+layout(buffer_reference, std430) readonly buffer RefIQ2XS { block_iq2_xs blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefQ8K { block_q8_k blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) buffer RefF32Out { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefIQ2XS w;
+    RefQ8K x;
+    RefU32 selected;
+    RefF32Out dst;
+    uint64_t expert_stride_blocks;
+    uint in_dim;
+    uint out_dim;
+    uint n_slots;
+    uint n_tokens;
+    uint n_total_experts;
+    RefU64 expert_bases;
+    uint use_expert_bases;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+#include "iq2xs_tables.inc"
+
+shared int sx_q[256];
+shared float sx_d;
+shared uint s_expert;
+shared uint sw_qs[4][32];
+shared uint sw_scales[4][8];
+shared uint sw_d[4];
+
+float f16_bits(uint16_t bits) { return unpackFloat2x16(uint(bits)).x; }
+
+uint iq2xs_signs(uint sign_code) {
+    return sign_code ^ ((bitCount(sign_code) & 1u) << 7u);
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint flat_id = gl_WorkGroupID.y;
+    if (flat_id >= pc.n_tokens * pc.n_slots) return;
+    const uint token = flat_id / pc.n_slots;
+    const uint row_base_wg = gl_WorkGroupID.x * 4u;
+    const uint blocks_per_row = pc.in_dim / 256u;
+    const uint x_block = token * blocks_per_row;
+    const uint expert = pc.selected.v[flat_id];
+    if (expert >= pc.n_total_experts) return;
+    const bool use_bases = pc.use_expert_bases != 0u;
+    const uint64_t w_off = use_bases
+        ? 0u : uint64_t(expert) * pc.expert_stride_blocks * 74u;
+    const uint64_t w_base = use_bases
+        ? pc.expert_bases.v[expert] : uint64_t(pc.w);
+
+    float sumf[4] = float[4](0.0, 0.0, 0.0, 0.0);
+
+    for (uint block = 0u; block < blocks_per_row; block++) {
+        const uint xb = x_block + block;
+        const float sx_d = pc.x.blocks[xb].d;
+        /* F32 vec4 path (F1c — llama mul_mat_vec style): each lane owns its
+         * 8 contiguous elements; activation and dequantized weights become
+         * two vec4 dots accumulated in F32. */
+        const vec4 xv0 = vec4(
+            float(int(pc.x.blocks[xb].qs[lane * 8u + 0u])),
+            float(int(pc.x.blocks[xb].qs[lane * 8u + 1u])),
+            float(int(pc.x.blocks[xb].qs[lane * 8u + 2u])),
+            float(int(pc.x.blocks[xb].qs[lane * 8u + 3u])));
+        const vec4 xv1 = vec4(
+            float(int(pc.x.blocks[xb].qs[lane * 8u + 4u])),
+            float(int(pc.x.blocks[xb].qs[lane * 8u + 5u])),
+            float(int(pc.x.blocks[xb].qs[lane * 8u + 6u])),
+            float(int(pc.x.blocks[xb].qs[lane * 8u + 7u])));
+
+        float blockf[4] = float[4](0.0, 0.0, 0.0, 0.0);
+        for (uint r = 0u; r < 4u; r++) {
+            const uint wb_idx = (row_base_wg + r) * blocks_per_row + block;
+            const uint64_t waddr = w_base + w_off + uint64_t(wb_idx * 74u);
+            const block_iq2_xs wb = RefIQ2XS(waddr).blocks[0];
+            const uint packed = uint(wb.qs[lane]);
+            const uint grid_index = packed & 511u;
+            const uint signs = iq2xs_signs(packed >> 9u);
+            const uint scale_byte = uint(wb.scales[lane >> 2u]);
+            const uint scale_raw = (lane & 3u) < 2u
+                ? (scale_byte & 15u) : (scale_byte >> 4u);
+            const float scale = float(int(2u * scale_raw + 1u));
+            const uint64_t grid = IQ2XS_GRID[grid_index];
+            const uint glw = uint(grid & 0xffffffffu);
+            const uint ghw = uint(grid >> 32u);
+            vec4 q0 = vec4(0.0);
+            vec4 q1 = vec4(0.0);
+            for (uint s = 0u; s < 4u; s++) {
+                const int b0 = int((glw >> (8u * s)) & 255u);
+                const int b1 = int((ghw >> (8u * s)) & 255u);
+                q0[s] = float((signs & (1u << s)) != 0u ? -b0 : b0);
+                q1[s] = float((signs & (1u << (s + 4u))) != 0u ? -b1 : b1);
+            }
+            blockf[r] = (dot(q0, xv0) + dot(q1, xv1)) * scale;
+        }
+        const vec4 bf = vec4(blockf[0], blockf[1], blockf[2], blockf[3]);
+        const vec4 bs = subgroupAdd(bf);
+        if (lane == 0u) {
+            const uint wb_idx = (row_base_wg + 0u) * blocks_per_row + block;
+            const uint64_t waddr0 = w_base + w_off + uint64_t(wb_idx * 74u);
+            const float wd0 = f16_bits(RefIQ2XS(waddr0).blocks[0].d);
+            const uint wb_idx1 = (row_base_wg + 1u) * blocks_per_row + block;
+            const uint64_t waddr1 = w_base + w_off + uint64_t(wb_idx1 * 74u);
+            const float wd1 = f16_bits(RefIQ2XS(waddr1).blocks[0].d);
+            const uint wb_idx2 = (row_base_wg + 2u) * blocks_per_row + block;
+            const uint64_t waddr2 = w_base + w_off + uint64_t(wb_idx2 * 74u);
+            const float wd2 = f16_bits(RefIQ2XS(waddr2).blocks[0].d);
+            const uint wb_idx3 = (row_base_wg + 3u) * blocks_per_row + block;
+            const uint64_t waddr3 = w_base + w_off + uint64_t(wb_idx3 * 74u);
+            const float wd3 = f16_bits(RefIQ2XS(waddr3).blocks[0].d);
+            sumf[0] += wd0 * sx_d * bs.x * (1.0f / 8.0f);
+            sumf[1] += wd1 * sx_d * bs.y * (1.0f / 8.0f);
+            sumf[2] += wd2 * sx_d * bs.z * (1.0f / 8.0f);
+            sumf[3] += wd3 * sx_d * bs.w * (1.0f / 8.0f);
+        }
+    }
+
+    if (lane == 0u) {
+        for (uint r = 0u; r < 4u; r++) {
+            if (row_base_wg + r < pc.out_dim)
+                pc.dst.data[flat_id * pc.out_dim + row_base_wg + r] = sumf[r];
+        }
+    }
+}

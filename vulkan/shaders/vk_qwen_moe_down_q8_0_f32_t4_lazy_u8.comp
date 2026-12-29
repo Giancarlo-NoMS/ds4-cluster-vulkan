@@ -1,0 +1,115 @@
+// Qwen T4 down projection with byte loads delayed until each PK package.
+// Same arithmetic and dispatch contract as the hoisted T4 down kernel.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+struct block_q8_0 { uint16_t d; int8_t qs[32]; };
+layout(buffer_reference, std430) readonly buffer RefQ8 { block_q8_0 blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefF32X { float v[]; };
+layout(buffer_reference, std430) buffer RefF32Out { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefU64 down_bases;
+    RefF32X mid;
+    RefF32Out dst;
+    RefU32 entries;
+    RefU32 offsets;
+    RefU32 tile_expert;
+    RefU32 tile_entry0;
+    RefU32 tile_count;
+    uint in_dim;
+    uint out_dim;
+    uint n_slots;
+    uint n_tokens;
+} pc;
+
+#define TILE_M 4u
+#define NROW 2u
+layout(constant_id = 0) const uint PK = 8u;
+layout(constant_id = 1) const uint RROWS = 1u;
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+float f16_bits(uint16_t bits) { return unpackFloat2x16(uint(bits)).x; }
+
+void main() {
+    const uint tile_id = gl_WorkGroupID.y;
+    if (tile_id >= pc.tile_count.v[0]) return;
+    const uint row0 = gl_WorkGroupID.x * (4u * RROWS) + gl_SubgroupID * RROWS;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint expert = pc.tile_expert.v[tile_id];
+    const uint e0 = pc.tile_entry0.v[tile_id];
+    const uint m = min(TILE_M, pc.offsets.v[expert + 1u] - e0);
+    uint tok[TILE_M];
+    uint slot[TILE_M];
+    for (uint t = 0u; t < TILE_M; t++) {
+        tok[t] = 0u;
+        slot[t] = 0u;
+        if (t < m) {
+            tok[t] = pc.entries.v[(e0 + t) * 4u];
+            slot[t] = pc.entries.v[(e0 + t) * 4u + 1u];
+        }
+    }
+    const uint blocks = pc.in_dim / 32u;
+    if (blocks == 0u) return;
+    float acc[NROW][TILE_M];
+    for (uint r = 0u; r < NROW; r++)
+        for (uint t = 0u; t < TILE_M; t++) acc[r][t] = 0.0f;
+    for (uint b = lane; b < blocks; b += 32u) {
+        float p[NROW][TILE_M];
+        float d[NROW];
+        RefQ8 blk[NROW];
+        for (uint r = 0u; r < NROW; r++) {
+            for (uint t = 0u; t < TILE_M; t++) p[r][t] = 0.0f;
+            if (r >= RROWS || row0 + r >= pc.out_dim) continue;
+            const uint64_t wrow = pc.down_bases.v[expert] +
+                uint64_t(row0 + r) * uint64_t(blocks) * 34u;
+            blk[r] = RefQ8(wrow + uint64_t(b) * 34u);
+            d[r] = f16_bits(blk[r].blocks[0].d);
+        }
+        for (uint i = 0u; i < 32u; i += PK) {
+            float fw[NROW][8];
+            for (uint r = 0u; r < NROW; r++) {
+                if (r >= RROWS) continue;
+                for (uint j = 0u; j < PK; j++)
+                    fw[r][j] = float(blk[r].blocks[0].qs[i + j]);
+            }
+            for (uint t = 0u; t < TILE_M; t++) {
+                if (t >= m) continue;
+                const uint xb = (tok[t] * pc.n_slots + slot[t]) * pc.in_dim +
+                                b * 32u + i;
+                for (uint j = 0u; j < PK; j++) {
+                    const float xv = pc.mid.v[xb + j];
+                    for (uint r = 0u; r < NROW; r++) {
+                        if (r >= RROWS) continue;
+                        p[r][t] += fw[r][j] * xv;
+                    }
+                }
+            }
+        }
+        for (uint r = 0u; r < NROW; r++) {
+            if (r >= RROWS || row0 + r >= pc.out_dim) continue;
+            for (uint t = 0u; t < TILE_M; t++) {
+                if (t >= m) continue;
+                acc[r][t] += d[r] * p[r][t];
+            }
+        }
+    }
+    for (uint r = 0u; r < NROW; r++) {
+        if (r >= RROWS || row0 + r >= pc.out_dim) continue;
+        for (uint t = 0u; t < TILE_M; t++) {
+            if (t >= m) continue;
+            const float sum = subgroupAdd(acc[r][t]);
+            if (lane == 0u) {
+                const uint idx = tok[t] * pc.n_slots + slot[t];
+                pc.dst.data[idx * pc.out_dim + row0 + r] = sum;
+            }
+        }
+    }
+}

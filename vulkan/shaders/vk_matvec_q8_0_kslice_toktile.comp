@@ -1,0 +1,140 @@
+// vk_matvec_q8_0_kslice_toktile.comp — Q8_0 k-window GEMM with token/row
+// register blocking (audit #3 etapa 4 pendencia 1: kslice toktile da
+// output QSA).
+//
+// Combines vk_matvec_q8_0_toktile.comp (RR rows x TR tokens per wave,
+// weight values decoded once and reused for the whole token tile) with the
+// k-window arithmetic of vk_matvec_q8_0_kslice_tiled.comp (2 rows x 32
+// tokens).  The current kslice-tiled is weight-bandwidth limited on the
+// QSA output shape [6144 -> 2560] x n_tok=64; the token tile recovers the
+// bandwidth of the promoted full toktile.
+//
+// Bit-exact vs vk_matvec_q8_0_kslice_tiled on the same window:
+//   * same lane -> Q8_0 block/value mapping (ix = lane/4 owns blocks
+//     ix, ix+8, ...; il = lane%4 owns values [8*il, 8*il+8));
+//   * same left-to-right 8-term sumq and `acc += d * sumq` per block;
+//   * same increasing-block order and subgroupAdd(32) reduction tree.
+// Only the register tile changes: RR rows (weight decode reused by every
+// token) and TR tokens (each activation vec4 pair reused by every row).
+//
+// Grid: (ceil(out_dim/RR), ceil(n_tok/TR)).
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_NV_explicit_typecast : require
+
+struct block_q8_0 {
+    uint16_t d;      // f16 scale bits (2 bytes)
+    int8_t   qs[32]; // 32 int8 weights
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ8Blocks {
+    block_q8_0 blocks[];
+};
+
+layout(buffer_reference, std430) readonly buffer RefF32v4 {
+    vec4 data[];
+};
+
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+/* Same 56 B layout as vk_matvec_q8_0_kslice_tiled.comp. */
+layout(push_constant, std430) uniform PC {
+    RefQ8Blocks w;        // weight base (row 0, k_off NOT applied here)
+    uint64_t w_raw;       // raw address (unused; layout compat)
+    RefF32v4    x;        // x base (host applied k_off/x_elem_off)
+    RefF32Out   dst;      // out base
+    uint ne00;            // k_cnt (window block count * 32, loop bound)
+    uint ne01;            // out_dim
+    uint n_tok;           // batch
+    uint nb_full;         // blocks per FULL weight row (full_in_dim/32)
+    uint k_off_blocks;    // k_off / 32 (window start block)
+    uint x_stride;        // elements between token rows (k_cnt or full)
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint TR = 32u; // tokens per wave
+layout(constant_id = 1) const uint RR = 2u;  // output rows per wave
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint ix = lane / 4u;   // 0..7 block groups (production mapping)
+    const uint il = lane % 4u;   // 0..3 lanes within a group
+    const uint row_base = gl_WorkGroupID.x * RR;
+    const uint tile = gl_WorkGroupID.y;
+    const uint t0 = tile * TR;
+
+    if (row_base >= pc.ne01) return;
+    const uint nb = pc.ne00 / 32u;      /* window blocks */
+    const uint n_tok = min(pc.n_tok - t0, TR);
+
+    float acc[RR][TR];
+    [[unroll]] for (uint r = 0u; r < RR; r++)
+        [[unroll]] for (uint t = 0u; t < TR; t++)
+            acc[r][t] = 0.0f;
+
+    for (uint ib = ix; ib < nb; ib += 8u) {
+        /* Weight values for the whole row tile, decoded once and reused
+         * for every token. */
+        float q[RR][8];
+        float dscale[RR];
+        [[unroll]] for (uint r = 0u; r < RR; r++) {
+            const uint row = row_base + r;
+            float q0 = 0.0, q1 = 0.0, q2 = 0.0, q3 = 0.0;
+            float q4 = 0.0, q5 = 0.0, q6 = 0.0, q7 = 0.0;
+            float d = 0.0f;
+            if (row < pc.ne01) {
+                const uint b0 = row * pc.nb_full + pc.k_off_blocks + ib;
+                q0 = float(pc.w.blocks[b0].qs[il * 8u + 0u]);
+                q1 = float(pc.w.blocks[b0].qs[il * 8u + 1u]);
+                q2 = float(pc.w.blocks[b0].qs[il * 8u + 2u]);
+                q3 = float(pc.w.blocks[b0].qs[il * 8u + 3u]);
+                q4 = float(pc.w.blocks[b0].qs[il * 8u + 4u]);
+                q5 = float(pc.w.blocks[b0].qs[il * 8u + 5u]);
+                q6 = float(pc.w.blocks[b0].qs[il * 8u + 6u]);
+                q7 = float(pc.w.blocks[b0].qs[il * 8u + 7u]);
+                d = float(unpackFloat2x16(uint(pc.w.blocks[b0].d)).x);
+            }
+            q[r][0] = q0; q[r][1] = q1; q[r][2] = q2; q[r][3] = q3;
+            q[r][4] = q4; q[r][5] = q5; q[r][6] = q6; q[r][7] = q7;
+            dscale[r] = d;
+        }
+        [[unroll]] for (uint t = 0u; t < TR; t++) {
+            if (t >= n_tok) continue;
+            const uint e0 = (t0 + t) * pc.x_stride + ib * 32u + il * 8u;
+            const vec4 yl0 = pc.x.data[e0 / 4u];
+            const vec4 yl1 = pc.x.data[e0 / 4u + 1u];
+            [[unroll]] for (uint r = 0u; r < RR; r++) {
+                const float sumq = q[r][0] * yl0.x +
+                                   q[r][1] * yl0.y +
+                                   q[r][2] * yl0.z +
+                                   q[r][3] * yl0.w +
+                                   q[r][4] * yl1.x +
+                                   q[r][5] * yl1.y +
+                                   q[r][6] * yl1.z +
+                                   q[r][7] * yl1.w;
+                acc[r][t] += dscale[r] * sumq;
+            }
+        }
+    }
+
+    /* Per-token subgroupAdd (same tree as the production kernel). */
+    [[unroll]] for (uint r = 0u; r < RR; r++) {
+        const uint row = row_base + r;
+        if (row >= pc.ne01) continue;
+        [[unroll]] for (uint t = 0u; t < TR; t++) {
+            if (t >= n_tok) continue;
+            const float s = subgroupAdd(acc[r][t]);
+            if (lane == 0u)
+                pc.dst.data[(t0 + t) * pc.ne01 + row] = s;
+        }
+    }
+}

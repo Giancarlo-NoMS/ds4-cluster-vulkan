@@ -1,0 +1,125 @@
+// vk_tp_spin.comp — TP gate release wait (Phase 6).
+//
+// The TP gate service thread writes the gate seq into a release word
+// (host-coherent memory) after the wire exchange lands the peer partials;
+// this wave spins on the word until it matches, unblocking the combine
+// kernels recorded after the gate. Mirrors Metal's encodeWaitForEvent:
+// the Vulkan 1.4 core removed in-command-buffer timeline semaphore
+// waits/signals and this RADV does not export the sync2 KHR semaphore
+// commands either (probe 2026-08-14), so a spin wave is the portable
+// equivalent. One 32-lane wave occupies a single SIMD slot for the
+// exchange duration (tens of us); the decode is lockstep-stalled at the
+// gate anyway, so there is no parallelism to lose.
+//
+// Two hard-won constraints (measured 2026-08-14):
+//  1. The loop must have an observable side effect: a pure
+//     `while (atomicAdd(word,0) != want) {}` is ELIMINATED by the
+//     RADV/LLVM -Os pipeline (the atomic RMW leaves memory unchanged and
+//     its result feeds only an empty loop, so the whole loop is dead and
+//     the combine races the exchange). The progress counter is that
+//     side effect.
+//  2. The coherent read must be throttled: a per-iteration atomic RMW on
+//     the release word saturates the shared L2 atomic pipe and STARVES
+//     every other queue on the same GPU (~61 s stalls observed with two
+//     local processes sharing one iGPU; irrelevant on the real 2-node
+//     pair, one GPU each, but wrong anyway). The plain load below is
+//     L1-cached (zero L2 traffic); the coherent view comes from the
+//     atomic every 4096 iterations (~8 us), which also bounds the
+//     stale-L1 exit latency.
+//
+// The service thread ALWAYS writes the release word (even when an
+// exchange fails, so end_commands can drain), so the wave can never spin
+// forever in the healthy path. A failed exchange writes the release with
+// DS4_VK_TP_RELEASE_FAIL_TAG (bit 0x40000000) ORed in: the wave exits
+// immediately with stale partials and the engine aborts the run via
+// ds4_gpu_tp_failed() before any further layer executes (AUDIT 3.1). The
+// `bound` field is the safety net: a bug or a wedged service thread must
+// never hang the ring past the amdgpu watchdog (lockup_timeout=60000 on
+// the leader, 2026-08-14 §7.18) — exceeding the bound just exits the
+// wave, the combine reads stale partials, and the engine aborts.
+//
+// Bound calibration (pair run 10, AUDIT 3.3): the bound is a SHADER-CLOCK
+// CYCLE count, not a probe count — a probe (load+branch) is ~3 ns on
+// gfx11, so the old 6.9M-probe default expired in ~20 ms and every gate
+// bailed before its exchange could land (silent stale-partial cascade
+// into the shard gaps). clock64() is the gfx11 shader clock (~2.4 GHz):
+// default 132e9 cycles ≈ 55 s < 60 s watchdog, covering header (15 s) +
+// exchange (35 s). The C default lives in ds4_vulkan.c
+// (DS4_VK_TP_SPIN_BOUND_DEFAULT); DS4_VK_TP_SPIN_BOUND overrides in
+// shader-clock cycles.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_shader_clock : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(buffer_reference, std430) coherent volatile buffer RefU32 { uint v[]; };
+// `coherent` is REQUIRED: without it the atomics/loads run at workgroup
+// scope against the GPU's L1, and the CPU's release store (the shared
+// L2) is never seen — the spin burned its whole bound while the release
+// sat in the L2 (pair run 19: layer 0 worked because its 1 ms release
+// landed before the spin's first L1-miss fetch; layer 1's 5 s release
+// was never observed and the RMW write-back of the stale L1 line even
+// clobbered it). Coherent memory makes every access go to the L2, the
+// coherence point the CPU's locked release store writes.
+
+layout(push_constant, std430) uniform PC {
+    RefU32 word;      // release word (device address)
+    uint want;        // expected value (seq, or BATCH_TAG|seq)
+    uint pad;         // alignment for the u64 bound
+    uint64_t bound;   // spin bound in shader-clock cycles (~55 s); 0 = unbounded
+    RefU32 progress;  // spin progress counter (device address)
+    RefU32 dbg;       // spin exit trace (device address): top nibble =
+                      // exit class (1 want-match, 2 FAIL-tag, 3 bound),
+                      // low 28 bits = elapsed shader cycles at exit
+} pc;
+
+#define DS4_VK_TP_RELEASE_FAIL_TAG 0x40000000u
+
+layout(local_size_x = 32) in;
+
+void main() {
+    uint64_t probes = 0u;
+    uint exit_code = 0u;
+    for (;;) {
+        uint v = pc.word.v[0];
+        if (v == pc.want) { exit_code = 0x10000000u | (v & 0xFFFFu); break; }
+        if ((v & DS4_VK_TP_RELEASE_FAIL_TAG) != 0u) {
+            exit_code = 0x20000000u | (v & 0xFFFFu); break;
+        }
+        probes++;
+        if ((probes & 0xFFFu) == 0u) {
+            /* observable side effect + coherent read (atomic bypasses
+             * the L1 and sees the CPU's release store at the L2) */
+            atomicAdd(pc.progress.v[0], 1u);
+            uint w = atomicAdd(pc.word.v[0], 0u);
+            if (w == pc.want) { exit_code = 0x10000000u | (w & 0xFFFFu); break; }
+            if ((w & DS4_VK_TP_RELEASE_FAIL_TAG) != 0u) {
+                exit_code = 0x20000000u | (w & 0xFFFFu); break;
+            }
+            if (pc.bound != 0u && probes > pc.bound) {
+                /* Bound exit: the service thread never wrote the release
+                 * in time. The bound is a PROBE count (~3 ns per plain
+                 * load), NOT shader cycles: clockARB() on this RADV is
+                 * not monotonic (test_vk_clock measured a wrapped
+                 * 2^64-545301 delta over 25 s), so a cycle bound fires
+                 * at random times (pair run 18: spins "exited" 5 s
+                 * before their releases; local: 0.2 ms into a 55 s
+                 * bound). NOTE: the release word is NOT tagged here — a
+                 * stale FAIL tag would make every later spin of the same
+                 * batch exit on garbage (poisoning); the service
+                 * thread's own timeout + FAIL-tagged release is the
+                 * failure path. */
+                exit_code = 0x30000000u;
+                break;
+            }
+        }
+    }
+    /* Exit-reason trace: top nibble = exit class (1 want-match, 2
+     * FAIL-tag, 3 bound). Written with an atomicExchange (plain stores
+     * can stay in the GPU's L1; the CPU reads this word for the DIAG). */
+    if (exit_code != 0u) {
+        atomicExchange(pc.dbg.v[0], exit_code);
+        memoryBarrierBuffer();
+    }
+}

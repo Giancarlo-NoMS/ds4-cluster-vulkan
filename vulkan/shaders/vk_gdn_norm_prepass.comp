@@ -1,0 +1,91 @@
+// Qwen4Exp GDN Q/K normalize + qk_dot prepass — Fase 3 (audit llama.cpp).
+// One workgroup per (token, qk_head): computes q_inv/k_inv with the EXACT
+// pre-Fase-3 order (32 lanes accumulate 4 elements each, lane 0 sums the
+// 32 partials sequentially — same grouping as vk_gdn_recurrence_common
+// P2.1), overwrites the q/k slices with the normalized vectors and writes
+// qk_dot[token][qk_head]. The column-shard recurrence then needs no
+// cross-lane reduction for the algebra term and no per-token norm.
+//
+// qk_dot order: lane partials over idx = lane*4+i (elements lane*4..lane*4+3
+// — same grouping as P2.1), then lane 0 sums the 32 partials sequentially.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float data[]; };
+layout(buffer_reference, std430) buffer RefF32W { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32W q;
+    RefF32W k;
+    RefF32W qk_dot;
+    uint qk_heads;
+    uint key_dim;
+    uint n_tokens;
+    float eps;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+shared float sq_part[32];
+shared float sk_part[32];
+shared float q_inv_s;
+shared float k_inv_s;
+shared float qk_dot_s;
+
+void main() {
+    const uint wh = gl_WorkGroupID.x;
+    const uint token = wh / pc.qk_heads;
+    const uint qk_head = wh % pc.qk_heads;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint q_base = token * pc.qk_heads * pc.key_dim +
+                        qk_head * pc.key_dim;
+
+    // --- Q/K inv norms once (exact P2.1 order) ---
+    float s_q = 0.0f; float s_k = 0.0f;
+    for (uint i = 0u; i < 4u; ++i) {
+        uint idx = lane * 4u + i;
+        if (idx < pc.key_dim) {
+            float qv = pc.q.data[q_base + idx];
+            float kv = pc.k.data[q_base + idx];
+            s_q += qv * qv; s_k += kv * kv;
+        }
+    }
+    sq_part[lane] = s_q; sk_part[lane] = s_k;
+    barrier();
+    if (lane == 0u) {
+        float ss_q = 0.0f; float ss_k = 0.0f;
+        for (uint j = 0u; j < 32u; ++j) { ss_q += sq_part[j]; ss_k += sk_part[j]; }
+        q_inv_s = 1.0f / max(sqrt(ss_q), pc.eps);
+        k_inv_s = 1.0f / max(sqrt(ss_k), pc.eps);
+    }
+    barrier();
+
+    // --- qk_dot once (exact P2.1 order) ---
+    {
+        float p = 0.0f;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint idx = lane * 4u + i;
+            if (idx < pc.key_dim) {
+                float qn = pc.q.data[q_base + idx] * q_inv_s;
+                float kn = pc.k.data[q_base + idx] * k_inv_s;
+                p += qn * kn;
+            }
+        }
+        sq_part[lane] = p;
+    }
+    barrier();
+    if (lane == 0u) {
+        float s = 0.0f; for (uint j = 0u; j < 32u; ++j) s += sq_part[j];
+        qk_dot_s = s;
+    }
+    barrier();
+
+    // --- normalize in place + publish qk_dot ---
+    for (uint i = lane; i < pc.key_dim; i += 32u) {
+        pc.q.data[q_base + i] = pc.q.data[q_base + i] * q_inv_s;
+        pc.k.data[q_base + i] = pc.k.data[q_base + i] * k_inv_s;
+    }
+    if (lane == 0u)
+        pc.qk_dot.data[token * pc.qk_heads + qk_head] = qk_dot_s;
+}

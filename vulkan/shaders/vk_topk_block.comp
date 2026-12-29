@@ -1,0 +1,84 @@
+// vk_topk_block.comp — bitonic-sort stage of the DS4 top-k selection
+// (indexer + router), mirror of Metal kernel_argsort_f32_i32_desc.
+//
+// One workgroup per (score-block, token): NTH consecutive scores of a token
+// row are staged in shared memory next to their indices, and a standard
+// bitonic network sorts the INDICES by descending score. Indices beyond the
+// row length (padding, >= ne00) sink to the end of the block. The first
+// block_top_k indices of each block are written to dst[ib*top_k + ...].
+//
+// NTH is a specialization constant (power of two, host picks it like Metal:
+// largest NTH with 2*NTH <= max_threads). The comparison network is
+// deterministic for a total order, so the output is identical for any NTH.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(constant_id = 0) const uint NTH = 128u;
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefU32 { uint v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 src0;      // f32 [n_tokens][ne00] scores
+    RefU32 dst;       // u32 [n_tokens][ne0] indices
+    uint ne00;        // row length (n_comp)
+    uint ne01;        // n_tokens
+    uint nb01;        // score row stride, bytes
+    uint ne0;         // work_width (dst row stride in u32)
+    uint top_k;       // block_top_k written per block
+} pc;
+
+layout(local_size_x_id = 0) in;
+
+shared uint sidx[NTH];
+shared float sval[NTH];
+
+bool better_desc(uint ia, float a, uint ib, float b) {
+    if (ia >= pc.ne00) return false;
+    if (ib >= pc.ne00) return true;
+    return a > b || (a == b && ia < ib);
+}
+
+void main() {
+    const uint col = gl_LocalInvocationID.x;
+    const uint gid = gl_WorkGroupID.x;
+    const uint ib = gid / pc.ne01;          /* block within the row */
+    const uint i01 = gid % pc.ne01;         /* token */
+    const uint i00 = ib * NTH;              /* block base in the row */
+
+    const uint src_stride = pc.nb01 >> 2u;
+
+    sidx[col] = i00 + col;
+    if (i00 + col < pc.ne00) {
+        sval[col] = pc.src0.v[i01 * src_stride + i00 + col];
+    }
+    barrier();
+
+    for (uint k = 2u; k <= NTH; k *= 2u) {
+        for (uint j = k / 2u; j > 0u; j /= 2u) {
+            const uint ixj = col ^ j;
+            if (ixj > col) {
+                const uint ia = sidx[col];
+                const uint ib = sidx[ixj];
+                const float va = ia < pc.ne00 ? sval[ia - i00] : 0.0f;
+                const float vb = ib < pc.ne00 ? sval[ib - i00] : 0.0f;
+                if ((col & k) == 0u) {
+                    if (!better_desc(ia, va, ib, vb)) {
+                        const uint t = sidx[col]; sidx[col] = sidx[ixj]; sidx[ixj] = t;
+                    }
+                } else {
+                    if (better_desc(ia, va, ib, vb)) {
+                        const uint t = sidx[col]; sidx[col] = sidx[ixj]; sidx[ixj] = t;
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+
+    /* copy the block's top_k indices out (no padding) */
+    if (ib * pc.top_k + col < pc.ne0 && col < pc.top_k) {
+        pc.dst.v[ib * pc.top_k + i01 * pc.ne0 + col] = sidx[col];
+    }
+}

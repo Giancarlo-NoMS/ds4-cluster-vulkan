@@ -1,0 +1,46 @@
+// Diagnostic only: two Wave32 rows4 groups with shared Q8_0 activation LDS.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+struct block_iq4_nl { uint16_t d; uint8_t qs[16]; };
+struct block_q8_0 { uint16_t d; int8_t qs[32]; };
+layout(buffer_reference, std430) readonly buffer RefIQ4NL { block_iq4_nl blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefQ8_0 { block_q8_0 blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) buffer RefF32Out { float data[]; };
+layout(push_constant, std430) uniform PC { RefIQ4NL w; RefQ8_0 x; RefU32 selected; RefF32Out dst; uint64_t expert_stride_blocks; uint in_dim; uint out_dim; uint n_slots; uint n_tokens; uint n_total_experts; RefU64 expert_bases; uint use_expert_bases; uint pad; } pc;
+layout(local_size_x=64,local_size_y=1,local_size_z=1) in;
+const int kvalues_iq4nl[16]=int[16](-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113);
+shared int sx_q[2][32]; shared uint sx_d[2]; shared uint s_expert;
+shared uint sw_qpack[2][8][4][8]; shared uint sw_d[2][8][4];
+float f16_bits(uint16_t b){return unpackFloat2x16(uint(b)).x;}
+void store_qpack(uint s,uint r,uint c,uint q0,uint q1){sw_qpack[s][r][c][gl_SubgroupInvocationID&7u]=(q0&255u)|((q1&255u)<<8u);}
+void main(){
+ const uint local=gl_LocalInvocationID.x,lane=gl_SubgroupInvocationID,wave=local>>5u,cluster=lane>>3u,sublane=lane&7u;
+ const uint row_slot=wave*4u+cluster,row=gl_WorkGroupID.x*8u+row_slot,flat_id=gl_WorkGroupID.y;
+ const bool row_valid=row<pc.out_dim && flat_id<pc.n_tokens*pc.n_slots; const uint token=flat_id/pc.n_slots;
+ const uint blocks_per_row=pc.in_dim/32u,x_block=token*blocks_per_row;
+ if(local==0u)s_expert=pc.selected.v[flat_id]; barrier(); const uint expert=s_expert;
+ const bool expert_valid=expert<pc.n_total_experts; const bool use_bases=pc.use_expert_bases!=0u; float row_sum=0.0f;
+ uint first_xq=0u,first_xd=0u,first_wq0=0u,first_wq1=0u,first_wd=0u;
+ if(blocks_per_row!=0u){first_xq=uint(pc.x.blocks[x_block].qs[lane]); if(local==0u)first_xd=uint(pc.x.blocks[x_block].d);
+  if(row_valid&&expert_valid){const uint rb0=row*blocks_per_row; if(use_bases){RefIQ4NL rb=RefIQ4NL(pc.expert_bases.v[expert]+uint64_t(rb0)*18u); if(sublane==0u)first_wd=uint(rb.blocks[0].d); first_wq0=uint(rb.blocks[0].qs[sublane*2u]); first_wq1=uint(rb.blocks[0].qs[sublane*2u+1u]);}else{const uint bi=expert*uint(pc.expert_stride_blocks)+rb0; if(sublane==0u)first_wd=uint(pc.w.blocks[bi].d); first_wq0=uint(pc.w.blocks[bi].qs[sublane*2u]); first_wq1=uint(pc.w.blocks[bi].qs[sublane*2u+1u]);}}
+ }
+ if(local==0u)sx_d[0]=first_xd; if(local<32u)sx_q[0][local]=int(first_xq);
+ if(row_valid&&expert_valid){if(sublane==0u)sw_d[0][row_slot][cluster]=first_wd;store_qpack(0u,row_slot,cluster,first_wq0,first_wq1);} barrier();
+ for(uint block=0u;block<blocks_per_row;block++){
+  const uint cur=block&1u,next=cur^1u; const bool have_next=block+1u<blocks_per_row;
+  uint next_xq=0u,next_xd=0u,next_wq0=0u,next_wq1=0u,next_wd=0u;
+  if(have_next){const uint nb=block+1u,xb=x_block+nb; next_xq=uint(pc.x.blocks[xb].qs[lane]); if(local==0u)next_xd=uint(pc.x.blocks[xb].d); if(row_valid&&expert_valid){const uint rb0=row*blocks_per_row+nb; if(use_bases){RefIQ4NL rb=RefIQ4NL(pc.expert_bases.v[expert]+uint64_t(rb0)*18u);if(sublane==0u)next_wd=uint(rb.blocks[0].d);next_wq0=uint(rb.blocks[0].qs[sublane*2u]);next_wq1=uint(rb.blocks[0].qs[sublane*2u+1u]);}else{const uint bi=expert*uint(pc.expert_stride_blocks)+rb0;if(sublane==0u)next_wd=uint(pc.w.blocks[bi].d);next_wq0=uint(pc.w.blocks[bi].qs[sublane*2u]);next_wq1=uint(pc.w.blocks[bi].qs[sublane*2u+1u]);}}}
+  if(row_valid&&expert_valid){const uint pair=(sublane&3u)*2u,q0=sw_qpack[cur][row_slot][cluster][pair],q1=sw_qpack[cur][row_slot][cluster][pair+1u],shift=(sublane>>2u)*4u;uint qpack=0u,xbits=0u;for(uint k=0u;k<4u;k++){const uint value=sublane*4u+k,qword=k<2u?q0:q1,qbyte=(qword>>(8u*(k&1u)))&255u,qindex=(qbyte>>shift)&15u; qpack|=(uint(kvalues_iq4nl[qindex])&255u)<<(8u*k);xbits|=(uint(sx_q[cur][value])&255u)<<(8u*k);} const int packed=dotPacked4x8EXT(int(qpack),int(xbits)),bs=subgroupClusteredAdd(packed,8u); if(sublane==0u)row_sum+=f16_bits(uint16_t(sw_d[cur][row_slot][cluster]))*f16_bits(uint16_t(sx_d[cur]))*float(bs);}
+  if(have_next){if(local==0u)sx_d[next]=next_xd;if(local<32u)sx_q[next][local]=int(next_xq);if(row_valid&&expert_valid){if(sublane==0u)sw_d[next][row_slot][cluster]=next_wd;store_qpack(next,row_slot,cluster,next_wq0,next_wq1);}} barrier();
+ }
+ if(row_valid&&expert_valid&&sublane==0u)pc.dst.data[flat_id*pc.out_dim+row]=row_sum;
+}

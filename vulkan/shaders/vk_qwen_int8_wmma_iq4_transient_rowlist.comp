@@ -1,0 +1,205 @@
+// Transient IQ4_NL -> INT8-WMMA routed-down producer.
+//
+// One workgroup owns one (expert, output-N tile, M-tile).  It decodes the
+// expert's 16 IQ4 output blocks for one K32 block once into LDS, reuses that
+// tile for up to sixteen indirect routed rows, and writes the existing
+// entry-major down_slots plus token-major partials layouts.  n_owned carries
+// a benchmark/integration filter marker: 0x80000000|threshold selects only
+// experts with M_e>=threshold; the normal grouped producer uses
+// 0x40000000|threshold to select the complementary small experts.
+
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_NV_explicit_typecast : require
+
+struct block_iq4_nl { uint16_t d; uint8_t qs[16]; };
+struct block_q8_0 { uint16_t d; int8_t qs[32]; };
+
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefIQ4 { block_iq4_nl blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefQ8_0 { block_q8_0 blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefU64 down_bases;
+    RefQ8_0 mid_q8;
+    RefU32 entries;
+    RefU32 offsets;
+    RefF32W down_slots;
+    RefF32W partials;
+    uint in_dim;
+    uint out_dim;
+    uint n_slots;
+    uint n_tokens;
+    uint n_total_experts;
+    uint n_owned;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+#define MAXB 32u
+const int kvalues_iq4nl[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113);
+
+coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> cm_a;
+coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> cm_b;
+coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cm_c;
+
+shared int8_t a_tile[256];
+shared int8_t b_tile[512];
+shared uint16_t b_d[16];
+shared int block_dot[256];
+shared uint stok[16];
+shared uint sslot[16];
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint tile_col = gl_WorkGroupID.x;
+    const uint tile_row = gl_WorkGroupID.z;
+    const uint expert = gl_WorkGroupID.y;
+    if (expert >= pc.n_total_experts) return;
+    const uint off = pc.offsets.v[expert];
+    const uint end = pc.offsets.v[expert + 1u];
+    const uint m = end - off;
+    const uint filter_mode = pc.n_owned >> 30u;
+    const uint threshold = pc.n_owned & 0x3fffffffu;
+    if (filter_mode == 2u && m < threshold) return;
+    if (filter_mode == 1u && m >= threshold) return;
+
+    const uint base = tile_row * 16u;
+    if (base >= m) return;
+    const uint mc = m - base < 16u ? m - base : 16u;
+    const uint row0 = tile_col; /* output tile is the x dimension */
+    const uint col0 = row0 * 16u;
+    if (col0 >= pc.out_dim) return;
+    const uint blocks_per_row = pc.in_dim / 32u;
+    if (blocks_per_row > MAXB) return;
+
+    if (lane < 16u) {
+        const uint e = off + base + lane;
+        if (lane < mc) {
+            stok[lane] = pc.entries.v[e * 4u + 0u];
+            sslot[lane] = pc.entries.v[e * 4u + 1u];
+        } else {
+            stok[lane] = 0u;
+            sslot[lane] = 0u;
+        }
+    }
+    barrier();
+
+    float acc[8];
+    for (uint j = 0u; j < 8u; j++) acc[j] = 0.0f;
+    for (uint block = 0u; block < blocks_per_row; block++) {
+        /* Decode the output-column IQ4 blocks at this K32 position. */
+        for (uint c = lane; c < 16u; c += 32u) {
+            const uint64_t addr = pc.down_bases.v[expert] +
+                (uint64_t(col0 + c) * uint64_t(blocks_per_row) + block) * 18u;
+            b_d[c] = RefIQ4(addr).blocks[0].d;
+        }
+        for (uint e = lane; e < 16u * 18u; e += 32u) {
+            const uint c = e / 18u;
+            const uint byte = e % 18u;
+            const uint64_t addr = pc.down_bases.v[expert] +
+                (uint64_t(col0 + c) * uint64_t(blocks_per_row) + block) * 18u;
+            const block_iq4_nl wb = RefIQ4(addr).blocks[0];
+            if (byte >= 2u) {
+                const uint packed = uint(wb.qs[byte - 2u]);
+                const uint qbyte = byte - 2u;
+                b_tile[qbyte * 16u + c] =
+                    int8_t(kvalues_iq4nl[packed & 15u]);
+                b_tile[(16u + qbyte) * 16u + c] =
+                    int8_t(kvalues_iq4nl[packed >> 4u]);
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+
+        for (uint j = 0u; j < 8u; j++) {
+            const uint e = lane * 8u + j;
+            const uint r = e / 16u;
+            const uint c = e & 15u;
+            if (r < mc) {
+                const uint mid_block =
+                    (stok[r] * pc.n_slots + sslot[r]) * blocks_per_row + block;
+                const block_q8_0 ab = pc.mid_q8.blocks[mid_block + 0u];
+                a_tile[e] = ab.qs[c];
+            } else {
+                a_tile[e] = int8_t(0);
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+        cm_c = coopmat<int, gl_ScopeSubgroup, 16, 16,
+                       gl_MatrixUseAccumulator>(0);
+        coopMatLoad(cm_a, a_tile, 0u, 16u,
+                    gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(cm_b, b_tile, 0u, 16u,
+                    gl_CooperativeMatrixLayoutRowMajor);
+        cm_c = coopMatMulAdd(cm_a, cm_b, cm_c);
+
+        for (uint j = 0u; j < 8u; j++) {
+            const uint e = lane * 8u + j;
+            const uint r = e / 16u;
+            const uint c = e & 15u;
+            if (r < mc) {
+                const uint mid_block =
+                    (stok[r] * pc.n_slots + sslot[r]) * blocks_per_row + block;
+                const block_q8_0 ab = pc.mid_q8.blocks[mid_block + 0u];
+                a_tile[e] = ab.qs[16u + c];
+            } else {
+                a_tile[e] = int8_t(0);
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+        coopMatLoad(cm_a, a_tile, 0u, 16u,
+                    gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(cm_b, b_tile, 256u, 16u,
+                    gl_CooperativeMatrixLayoutRowMajor);
+        cm_c = coopMatMulAdd(cm_a, cm_b, cm_c);
+        coopMatStore(cm_c, block_dot, 0u, 16u,
+                     gl_CooperativeMatrixLayoutRowMajor);
+        memoryBarrierShared();
+        barrier();
+
+        for (uint j = 0u; j < 8u; j++) {
+            const uint e = lane * 8u + j;
+            const uint r = e / 16u;
+            const uint c = e & 15u;
+            if (r < mc) {
+                const uint mid_block =
+                    (stok[r] * pc.n_slots + sslot[r]) * blocks_per_row + block;
+                /* Keep the same left-associated FP32 epilogue expression as
+                 * the production grouped shader.  The integer WMMA dot is
+                 * exact; matching this expression also preserves the
+                 * production compiler's multiply/add contraction behavior. */
+                const float as = unpackFloat2x16(uint(
+                    pc.mid_q8.blocks[mid_block].d)).x;
+                const float bs = unpackFloat2x16(uint(b_d[c])).x;
+                acc[j] += bs * as * float(block_dot[e]);
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+
+    for (uint j = 0u; j < 8u; j++) {
+        const uint e = lane * 8u + j;
+        const uint r = e / 16u;
+        const uint c = e & 15u;
+        if (r < mc) {
+            const uint entry = off + base + r;
+            pc.down_slots.v[entry * pc.out_dim + col0 + c] = acc[j];
+            pc.partials.v[(stok[r] * pc.n_slots + sslot[r]) *
+                          pc.out_dim + col0 + c] = acc[j];
+        }
+    }
+}

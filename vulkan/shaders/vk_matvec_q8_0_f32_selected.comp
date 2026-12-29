@@ -1,0 +1,106 @@
+// vk_matvec_q8_0_f32_selected.comp — selected-expert Q8_0 x F32 matvec for
+// the final Qwen3.8-Flash-Next-Q8_0 target (AUDIT-2026-10-06 Q02).
+//
+// Numeric contract: Q8_0 weight rows dequantized exactly (f16 d, int8 qs)
+// dotted against the direct F32 activation, matching the CPU oracle
+// qwen_row_dot_predict/qwen_row_dot for DS4_TENSOR_Q8_0 (no Q8_K/Q8_0
+// activation quantization is inherited from the IQ2/IQ4 chains).
+//
+// Grid: (ceil(out_dim/4), n_tokens*n_slots, 1), 32 threads = 1 wave32 per
+// output row, 4 rows per workgroup.  Each lane accumulates whole 32-value
+// Q8_0 blocks (lane = block index mod 32) and the subgroup reduces the row
+// dot.  Expert addressing uses the per-slot selected id with either the
+// per-expert BDA table (EP ownership: the sentinel base is never read
+// because the id is bounds-checked) or the contiguous stride mode.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+struct block_q8_0 { uint16_t d; int8_t qs[32]; };
+
+layout(buffer_reference, std430) readonly buffer RefQ8 { block_q8_0 blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefF32X { float v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) buffer RefF32Out { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefQ8 w;
+    RefF32X x;
+    RefU32 selected;
+    RefF32Out dst;
+    uint64_t expert_stride_blocks;
+    uint in_dim;
+    uint out_dim;
+    uint n_slots;
+    uint n_tokens;
+    uint n_total_experts;
+    RefU64 expert_bases;
+    uint use_expert_bases;
+    uint x_per_slot;   /* 1 = x is [slot][in_dim] (down mid), 0 = per-token */
+} pc;
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row_in_group = gl_SubgroupID;   // 0..3
+    const uint row = gl_WorkGroupID.x * 4u + row_in_group;
+    const uint flat_id = gl_WorkGroupID.y;     // token * n_slots + slot
+    if (row >= pc.out_dim || flat_id >= pc.n_tokens * pc.n_slots) return;
+
+    const uint expert = pc.selected.v[flat_id];
+    if (expert >= pc.n_total_experts) return;
+
+    const uint blocks_per_row = pc.in_dim / 32u;
+    if (blocks_per_row == 0u) return;
+    /* Gate/up activations are per token (shared by the slots); the down
+     * mid activation is per (token,slot). */
+    const uint act_row = pc.x_per_slot != 0u
+        ? flat_id : (flat_id / pc.n_slots);
+    const uint act_base = act_row * pc.in_dim;
+
+    /* Hoisted expert base (computed once per workgroup): absolute BDA table
+     * (EP ownership, sentinel ids are bounds-checked above) or the
+     * contiguous stride mode indexing the mapped weight buffer. */
+    const bool use_abs = pc.use_expert_bases != 0u;
+    uint64_t wbase = 0u;
+    uint w_idx0 = 0u;
+    if (use_abs) {
+        wbase = pc.expert_bases.v[expert] +
+                uint64_t(row) * uint64_t(blocks_per_row) * 34u;
+    } else {
+        w_idx0 = expert * uint(pc.expert_stride_blocks) +
+                 row * blocks_per_row;
+    }
+
+    float acc = 0.0f;
+    for (uint b = lane; b < blocks_per_row; b += 32u) {
+        float d = 0.0f;
+        float partial = 0.0f;
+        if (use_abs) {
+            RefQ8 blk = RefQ8(wbase + uint64_t(b) * 34u);
+            d = unpackFloat2x16(uint(blk.blocks[0].d)).x;
+            for (uint i = 0u; i < 32u; i++) {
+                partial += float(blk.blocks[0].qs[i]) *
+                           pc.x.v[act_base + b * 32u + i];
+            }
+        } else {
+            block_q8_0 blk = pc.w.blocks[w_idx0 + b];
+            d = unpackFloat2x16(uint(blk.d)).x;
+            for (uint i = 0u; i < 32u; i++) {
+                partial += float(blk.qs[i]) *
+                           pc.x.v[act_base + b * 32u + i];
+            }
+        }
+        acc += d * partial;
+    }
+
+    const float sum = subgroupAdd(acc);
+    if (lane == 0u) pc.dst.data[flat_id * pc.out_dim + row] = sum;
+}

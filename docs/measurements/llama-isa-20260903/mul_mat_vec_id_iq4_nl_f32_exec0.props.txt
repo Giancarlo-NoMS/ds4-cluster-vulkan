@@ -1,0 +1,6 @@
+name: compute
+description: Vulkan Compute Shader
+subgroupSize: 64
+stages: 0x20
+local_wg: [0,0,0]
+wg_denoms: [4,1,1]

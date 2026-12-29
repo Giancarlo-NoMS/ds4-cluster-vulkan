@@ -1,0 +1,69 @@
+// Qwen4Exp GDN recurrence RMS/gate epilogue — Fase 3 (2026-09-02).
+// Reads core[token][head][col] produced by the column-shard recurrence,
+// computes the per-head RMS with the pre-Fase-3 sequential order (lane 0
+// sums all value_dim elements — same as the old monolithic kernel), and
+// writes dst = core*inv_rms*ssm_norm[col]*sigmoid(z). Workgroups:
+// n_tokens * value_heads; local size 32.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float data[]; };
+layout(buffer_reference, std430) buffer RefF32W { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 z;
+    RefF32 norm;
+    RefF32W core;
+    RefF32W dst;
+    uint qk_heads;
+    uint value_heads;
+    uint key_dim;
+    uint value_dim;
+    uint n_tokens;
+    float eps;
+    /* TP dense value-head window: local head 0 is global head_base and rows
+     * are head_stride value heads apart (0 = compact window). */
+    uint head_base;
+    uint head_stride;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+shared float inv_rms;
+
+float stable_sigmoid(float x) {
+    if (x >= 0.0f) return 1.0f / (1.0f + exp(-x));
+    float e = exp(x);
+    return e / (1.0f + e);
+}
+
+void main() {
+    const uint wh = gl_WorkGroupID.x;
+    const uint token = wh / pc.value_heads;
+    const uint head = wh % pc.value_heads;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint head_stride = pc.head_stride != 0u
+        ? pc.head_stride : pc.value_heads;
+    const uint value_token_base =
+        token * head_stride * pc.value_dim +
+        (pc.head_base + head) * pc.value_dim;
+
+    if (lane == 0u) {
+        float ss = 0.0f;
+        for (uint j = 0u; j < pc.value_dim; ++j) {
+            float c = pc.core.data[value_token_base + j];
+            ss += c * c;
+        }
+        inv_rms = 1.0f / sqrt(ss / float(pc.value_dim) + pc.eps);
+    }
+    barrier();
+    const float ir = inv_rms;
+
+    for (uint j = lane; j < pc.value_dim; j += 32u) {
+        float gate = stable_sigmoid(pc.z.data[value_token_base + j]);
+        pc.dst.data[value_token_base + j] =
+            pc.core.data[value_token_base + j] * ir *
+            pc.norm.data[j] * gate;
+    }
+}

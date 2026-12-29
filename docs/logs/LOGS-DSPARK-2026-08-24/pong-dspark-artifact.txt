@@ -1,0 +1,14 @@
+O usuário pede para criar um jogo Pong em HTML e JavaScript. Preciso fornecer um código completo e funcional que possa ser executado em um navegador.加哥. Deve incluir HTML, CSS e JavaScript em um único arquivo.emset. Vou criar um jogo Pong Jogo clássico com duas raquetes, uma bola, placar e controle usando teclas.
+
+Vou estruturar o código:
+
+- HTML: canvas para renderizar o jogo.
+- CSS: estilo básico para centralizar o canvas.
+ Didžiulis.
+- JavaScript: lógica do jogo, movimentação dasжди, colisão, pontuação.
+
+加哥.
+
+Controles: jogador 1 (esquerda) com W e S, jogador 2 (direita) com setas para cima e baixo.
+
+Vou incluir também um botão

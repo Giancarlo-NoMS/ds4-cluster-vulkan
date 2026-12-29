@@ -1,0 +1,153 @@
+// Qwen prefill-only Q5_K x Q8_K cooperative-matrix path.
+// Q5 values remain unsigned integers [0,31].  Each Q5 scale/min group spans
+// K=32, so two exact K=16 integer WMMA partials are combined before applying
+// that group's affine scale and minimum correction in FP32.
+
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_NV_explicit_typecast : require
+
+struct block_q8_k_packed {
+    float d;
+    uint qs[64];
+    int16_t bsums[16];
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ8KPacked {
+    block_q8_k_packed blocks[];
+};
+layout(buffer_reference, std430) readonly buffer RefU8 { uint8_t data[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t data[]; };
+layout(buffer_reference, std430) writeonly buffer RefF32 { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefQ8KPacked x;
+    RefU8 b;       // decoded unsigned Q5 [K x Np], transposed
+    RefU8 scale;   // uint8 [N x blocks x 8]
+    RefU8 minv;    // uint8 [N x blocks x 8]
+    RefU16 d;      // fp16 [N x blocks]
+    RefU16 dmin;   // fp16 [N x blocks]
+    RefF32 dst;
+    uint m;
+    uint n;
+    uint k;
+    uint np;
+    uint blocks;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> cm_a;
+coopmat<uint8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> cm_b;
+coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cm_c;
+
+shared int8_t a_tile[4096];
+shared int partial[256];
+shared int group_dot[256];
+shared float group_local[2048];
+
+float f16_bits(uint16_t bits) {
+    return unpackFloat2x16(uint(bits)).x;
+}
+
+int8_t q8_byte(const block_q8_k_packed b, uint index) {
+    const uint word = b.qs[index >> 2u];
+    return int8_t((word >> ((index & 3u) * 8u)) & 0xffu);
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row0 = gl_WorkGroupID.y * 16u;
+    const uint col0 = gl_WorkGroupID.x * 16u;
+    if (row0 >= pc.m || col0 >= pc.n) return;
+
+    float acc[8];
+    for (uint j = 0u; j < 8u; j++) acc[j] = 0.0f;
+
+    for (uint block = 0u; block < pc.blocks; block++) {
+        for (uint e = lane; e < 4096u; e += 32u) {
+            const uint r = e >> 8u;
+            const uint c = e & 255u;
+            const block_q8_k_packed xb =
+                pc.x.blocks[(row0 + r) * pc.blocks + block];
+            a_tile[e] = q8_byte(xb, c);
+        }
+        memoryBarrierShared();
+        barrier();
+
+        for (uint group = 0u; group < 8u; group++) {
+            for (uint j = 0u; j < 8u; j++)
+                group_dot[lane * 8u + j] = 0;
+            memoryBarrierShared();
+            barrier();
+
+            for (uint part = 0u; part < 2u; part++) {
+                cm_c = coopmat<int, gl_ScopeSubgroup, 16, 16,
+                               gl_MatrixUseAccumulator>(0);
+                const uint k0 = group * 32u + part * 16u;
+                coopMatLoad(cm_a, a_tile, k0, 256u,
+                            gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(cm_b, pc.b.data,
+                            (block * 256u + k0) * pc.np + col0,
+                            pc.np, gl_CooperativeMatrixLayoutRowMajor);
+                cm_c = coopMatMulAdd(cm_a, cm_b, cm_c);
+                coopMatStore(cm_c, partial, 0u, 16u,
+                             gl_CooperativeMatrixLayoutRowMajor);
+                memoryBarrierShared();
+                barrier();
+                for (uint j = 0u; j < 8u; j++) {
+                    const uint e = lane * 8u + j;
+                    group_dot[e] += partial[e];
+                }
+                memoryBarrierShared();
+                barrier();
+            }
+
+            for (uint j = 0u; j < 8u; j++) {
+                const uint e = lane * 8u + j;
+                const uint r = e >> 4u;
+                const uint c = e & 15u;
+                const uint meta = ((col0 + c) * pc.blocks + block) * 8u + group;
+                const block_q8_k_packed xb =
+                    pc.x.blocks[(row0 + r) * pc.blocks + block];
+                const int xsum = int(xb.bsums[group * 2u]) +
+                                 int(xb.bsums[group * 2u + 1u]);
+                const float dw = f16_bits(pc.d.data[(col0 + c) * pc.blocks + block]);
+                const float dm = f16_bits(pc.dmin.data[(col0 + c) * pc.blocks + block]);
+                // Same semantic point as the rows4 production shader:
+                // (d*scale*integer_dot - dmin*min*Q8_sum) * Q8_d.
+                group_local[group * 256u + e] =
+                    (dw * float(pc.scale.data[meta]) * float(group_dot[e]) -
+                     dm * float(pc.minv.data[meta]) * float(xsum)) * xb.d;
+            }
+            memoryBarrierShared();
+            barrier();
+        }
+        // Match the Wave32 production subgroupClusteredAdd(local, 8) tree:
+        // xor-1 pairs, xor-2 quads, then xor-4 octet, and add once per block.
+        for (uint j = 0u; j < 8u; j++) {
+            const uint e = lane * 8u + j;
+            const float p01 = group_local[0u*256u+e] + group_local[1u*256u+e];
+            const float p23 = group_local[2u*256u+e] + group_local[3u*256u+e];
+            const float p45 = group_local[4u*256u+e] + group_local[5u*256u+e];
+            const float p67 = group_local[6u*256u+e] + group_local[7u*256u+e];
+            acc[j] += (p01 + p23) + (p45 + p67);
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+
+    for (uint j = 0u; j < 8u; j++) {
+        const uint e = lane * 8u + j;
+        const uint r = e >> 4u;
+        const uint c = e & 15u;
+        pc.dst.data[(row0 + r) * pc.n + col0 + c] = acc[j];
+    }
+}

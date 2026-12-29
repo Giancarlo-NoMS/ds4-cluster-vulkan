@@ -1,0 +1,96 @@
+// vk_router_finalize.comp — one-token router top-k selection, mirror of
+// Metal kernel_dsv4_router_finalize_one (256 threads): stages the 256
+// transformed scores (+ optional bias) and their indices in shared memory,
+// runs a descending bitonic network over the indices, and writes the first
+// n_expert_used (6) to selected. hash_mode instead copies the precomputed
+// hash row: selected[i] = hash[min(token, hash_rows-1)][i].
+//
+// Batch hash mode (use_token_buffer != 0): one workgroup per token
+// (grid.x = n_tokens); the token id comes from tokens[workgroup] and the
+// selected rows are written at [workgroup][0..n_expert_used). With
+// use_token_buffer == 0 the grid must be (1,1,1) and pc.token is used,
+// exactly as before (decode fast path).
+//
+// Ties keep the lower index (strict comparisons, no swap on equality),
+// like the Metal network.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) readonly buffer RefI32 { int v[]; };
+layout(buffer_reference, std430) buffer RefI32W { int v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 probs;    // f32 [n_expert]
+    RefF32 bias;     // f32 [n_expert] (has_bias)
+    RefI32 hash;     // i32 [hash_rows][n_expert_used] (hash_mode)
+    RefI32 tokens;   // i32 [1] (use_token_buffer)
+    RefI32W selected;// i32 [n_expert_used]
+    uint n_expert;   // 256
+    uint n_expert_used;  // 6
+    uint has_bias;
+    uint hash_mode;
+    uint use_token_buffer;
+    uint token;
+    uint hash_rows;
+    uint pad;
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+shared float sel_scores[256];
+shared int idx[256];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+
+    if (pc.hash_mode != 0u) {
+        const uint wg = gl_WorkGroupID.x;
+        if (tid == 0u) {
+            const uint token = pc.use_token_buffer != 0u
+                ? uint(pc.tokens.v[wg]) : pc.token;
+            const uint row = min(token, pc.hash_rows - 1u);
+            for (uint i = 0u; i < pc.n_expert_used; i++) {
+                pc.selected.v[wg * pc.n_expert_used + i] =
+                    pc.hash.v[row * pc.n_expert_used + i];
+            }
+        }
+        return;
+    }
+
+    if (tid >= pc.n_expert) return;
+
+    const float p = pc.probs.v[tid];
+    sel_scores[tid] = pc.has_bias != 0u ? p + pc.bias.v[tid] : p;
+    idx[tid] = int(tid);
+    barrier();
+
+    for (uint k = 2u; k <= pc.n_expert; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            const uint other = tid ^ j;
+            if (other > tid) {
+                if ((tid & k) == 0u) {
+                    if (sel_scores[uint(idx[tid])] <
+                        sel_scores[uint(idx[other])]) {
+                        const int tmp = idx[tid];
+                        idx[tid] = idx[other];
+                        idx[other] = tmp;
+                    }
+                } else {
+                    if (sel_scores[uint(idx[tid])] >
+                        sel_scores[uint(idx[other])]) {
+                        const int tmp = idx[tid];
+                        idx[tid] = idx[other];
+                        idx[other] = tmp;
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+    if (tid < pc.n_expert_used) {
+        pc.selected.v[tid] = idx[tid];
+    }
+    barrier();
+}

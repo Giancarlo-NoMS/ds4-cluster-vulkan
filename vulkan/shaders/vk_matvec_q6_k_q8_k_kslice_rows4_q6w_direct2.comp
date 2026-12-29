@@ -1,0 +1,134 @@
+// vk_matvec_q6_k_q8_k_kslice_rows4_q6w_direct2.comp
+//
+// K-window companion of the promoted production
+// vk_matvec_q6_k_q8_k_dp4_rows4_q6w_direct2 kernel (TP-EP dense split, GDN
+// ssm_out).  The four-row cluster geometry, packed-weight-word Q6 decode,
+// direct Q8_K activation reads, bsum-folded "q - 32" adjustment, integer
+// dot, correction terms and accumulation order are identical to the
+// promoted full-row kernel; only the block loop is bounded to the owned
+// complete 256-value super-blocks and the weight/activation bases are
+// advanced by k_off_blocks.  The two ranks' partials SUM to the full
+// projection (the full-window variant is bit-identical to the promoted
+// operator).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Layout-compatible view of the canonical 292-byte Q8_K block:
+// float d (4 B), 256 activation bytes (256 B), and bsums (32 B).
+struct block_q8_k_packed {
+    float d;
+    uint qs[64];
+    int16_t bsums[16];
+};
+
+// Q6_K is 210 bytes, which is not a multiple of 4.  Keep the native stride
+// explicitly and create typed views at byte addresses; this also handles the
+// 2-byte offset of every other Q6 block without inventing a padded layout.
+layout(buffer_reference, std430) readonly buffer RefU8 { uint8_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) readonly buffer RefQ8KPacked {
+    block_q8_k_packed blocks[];
+};
+layout(buffer_reference, std430) buffer RefF32Out { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefU32 w;              // weight base (row 0; k_off via k_off_blocks)
+    RefQ8KPacked x;        // full Q8_K activation rows
+    RefF32Out dst;         // out base
+    uint ne00;             // k_cnt (loop bound, multiple of 256)
+    uint ne01;             // out_dim (rows)
+    uint n_tok;            // tokens in x / out
+    uint nb_full;          // 256-blocks per FULL row (full_in_dim/256)
+    uint k_off_blocks;     // k_off / 256
+    uint pad;              // nonzero push-constant tail (safety checker)
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+float f16_bits(uint16_t bits) { return unpackFloat2x16(uint(bits)).x; }
+
+// Keep every physical dword transaction aligned; only the two aligned source
+// words are combined when the native block offset is 2.
+uint q6_load_word(uint64_t addr) {
+    const uint64_t aligned = addr & ~uint64_t(3u);
+    const uint shift = uint((addr & 3ul) * 8ul);
+    const uint lo = RefU32(aligned).v[0];
+    if (shift == 0u)
+        return lo;
+    const uint hi = RefU32(aligned + 4ul).v[0];
+    return (lo >> shift) | (hi << (32u - shift));
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint cluster = lane >> 3u;
+    const uint group = lane & 7u;
+    const uint row = gl_WorkGroupID.x * 4u + cluster;
+    const uint tok = gl_WorkGroupID.y;
+    const bool row_valid = row < pc.ne01 && tok < pc.n_tok;
+    const uint blocks = pc.ne00 / 256u;
+    const uint row_base = row * pc.nb_full + pc.k_off_blocks;
+    const uint x_base = tok * pc.nb_full + pc.k_off_blocks;
+    float sumf = 0.0f;
+
+    const uint h = group >> 2u;
+    const uint qtr = group & 3u;
+    const uint ql_word_base = (h << 4u) + ((qtr & 1u) << 3u);
+    const uint qh_word_base = h << 3u;
+    const uint scale_base = group * 2u;
+
+    for (uint block = 0u; block < blocks; block++) {
+        if (row_valid) {
+            const uint wb = row_base + block;
+            const uint xb = x_base + block;
+            const uint64_t waddr = uint64_t(pc.w) + uint64_t(wb) * 210ul;
+            const float xd = pc.x.blocks[xb].d;
+            const float d =
+                f16_bits(RefU16(waddr + 208ul).v[0]) * xd;
+            const int sc0 =
+                int(int8_t(RefU8(waddr + 192ul +
+                                 uint64_t(scale_base)).v[0]));
+            const int sc1 =
+                int(int8_t(RefU8(waddr + 192ul +
+                                 uint64_t(scale_base + 1u)).v[0]));
+            const int bsum0 = int(pc.x.blocks[xb].bsums[scale_base]);
+            const int bsum1 = int(pc.x.blocks[xb].bsums[scale_base + 1u]);
+            int acc0 = 0;
+            int acc1 = 0;
+            [[unroll]] for (uint j = 0u; j < 32u; j += 4u) {
+                const uint ql_word = q6_load_word(waddr +
+                    uint64_t((ql_word_base + (j >> 2u)) * 4u));
+                const uint qh_word = q6_load_word(waddr +
+                    uint64_t(128u + (qh_word_base + (j >> 2u)) * 4u));
+                const uint qlow = qtr < 2u
+                    ? ql_word & 0x0f0f0f0fu
+                    : (ql_word >> 4u) & 0x0f0f0f0fu;
+                const uint qhigh =
+                    ((qh_word >> (qtr * 2u)) & 0x03030303u) << 4u;
+                const uint qraw = qlow | qhigh;
+                const uint xbits =
+                    pc.x.blocks[xb].qs[(group * 32u + j) >> 2u];
+                if (j < 16u)
+                    acc0 += dotPacked4x8EXT(int(qraw), int(xbits));
+                else
+                    acc1 += dotPacked4x8EXT(int(qraw), int(xbits));
+            }
+            const int total = sc0 * (acc0 - 32 * bsum0) +
+                              sc1 * (acc1 - 32 * bsum1);
+            const int cluster_total = subgroupClusteredAdd(total, 8u);
+            if (group == 0u) sumf += d * float(cluster_total);
+        }
+    }
+    if (row_valid && group == 0u)
+        pc.dst.data[tok * pc.ne01 + row] = sumf;
+}

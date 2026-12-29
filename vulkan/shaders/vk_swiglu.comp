@@ -1,0 +1,24 @@
+// vk_swiglu.comp — SwiGLU FFN inner activation.
+// Mirrors Metal kernel_swiglu_f32 (metal/glu.metal):
+//   if limit > 1e-6: gate = min(gate, limit); up = clamp(up, -limit, limit)
+//   out = silu(gate) * up * alpha;  silu(x) = x / (1 + exp(-x))
+#version 460
+#extension GL_EXT_buffer_reference : require
+layout(buffer_reference, std430) readonly buffer RefF32 { float data[]; };
+layout(buffer_reference, std430) buffer RefF32W { float data[]; };
+layout(push_constant, std430) uniform PC {
+    RefF32 gate; RefF32 up; RefF32W dst; uint n; float alpha; float limit; uint pad;
+} pc;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    const uint i0 = gl_GlobalInvocationID.x;
+    if (i0 >= pc.n) return;
+    float g = pc.gate.data[i0];
+    float u = pc.up.data[i0];
+    if (pc.limit > 1.0e-6f) {
+        g = min(g, pc.limit);
+        u = clamp(u, -pc.limit, pc.limit);
+    }
+    const float silu = g / (1.0f + exp(-g));
+    pc.dst.data[i0] = silu * u * pc.alpha;
+}

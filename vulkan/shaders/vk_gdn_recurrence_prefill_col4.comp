@@ -1,0 +1,160 @@
+// Qwen GDN batched prefill: four columns of one value head share the
+// normalized Q/K tile for a four-token chunk.  The state update remains
+// strictly token-ordered inside each column wave; this changes only the
+// transient execution layout and does not change the recurrence contract.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float data[]; };
+layout(buffer_reference, std430) buffer RefF32W { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 q;
+    RefF32 k;
+    RefF32 v;
+    RefF32 decay;
+    RefF32 beta;
+    RefF32W state;
+    RefF32W core;
+    RefF32 qk_dot;
+    uint qk_heads;
+    uint value_heads;
+    uint key_dim;
+    uint value_dim;
+    uint n_tokens;
+    float eps;
+    /* TP dense value-head window: local head 0 is global head_base, rows are
+     * head_stride value heads apart (0 = compact window), and the local Q/K
+     * window starts at qk_head_base. */
+    uint head_base;
+    uint head_stride;
+    uint qk_head_base;
+} pc;
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+#define DS4_GDN_ROWS_PER_LANE 4u
+#define DS4_GDN_COL_TILE 4u
+#define DS4_GDN_TOKEN_TILE 4u
+
+/* One producer wave fills Q/K for four consecutive tokens.  All four
+ * consumer waves own different columns of the same value head, so the tile
+ * is reused without changing any token's arithmetic order. */
+shared float q_tile[DS4_GDN_TOKEN_TILE][128];
+shared float k_tile[DS4_GDN_TOKEN_TILE][128];
+shared float decay_tile[DS4_GDN_TOKEN_TILE];
+shared float beta_tile[DS4_GDN_TOKEN_TILE];
+shared float qk_tile[DS4_GDN_TOKEN_TILE];
+
+void gdn_col4_load_state(
+        out float s_shard[DS4_GDN_ROWS_PER_LANE],
+        uint head, uint col, uint lane) {
+    const uint state_base = head * pc.key_dim * pc.value_dim;
+    const uint row_base = col * pc.key_dim;
+    const uint state_elems = pc.key_dim * pc.value_dim;
+    for (uint r = 0u; r < DS4_GDN_ROWS_PER_LANE; ++r) {
+        const uint idx = row_base + r * 32u + lane;
+        s_shard[r] = (idx < state_elems)
+            ? pc.state.data[state_base + idx] : 0.0f;
+    }
+}
+
+void gdn_col4_store_state(
+        const float s_shard[DS4_GDN_ROWS_PER_LANE],
+        uint head, uint col, uint lane) {
+    const uint state_base = head * pc.key_dim * pc.value_dim;
+    const uint row_base = col * pc.key_dim;
+    const uint state_elems = pc.key_dim * pc.value_dim;
+    for (uint r = 0u; r < DS4_GDN_ROWS_PER_LANE; ++r) {
+        const uint idx = row_base + r * 32u + lane;
+        if (idx < state_elems)
+            pc.state.data[state_base + idx] = s_shard[r];
+    }
+}
+
+void main() {
+    const uint wave = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint tiles_per_head = pc.value_dim / DS4_GDN_COL_TILE;
+    const uint tile = gl_WorkGroupID.x;
+    if (tiles_per_head == 0u || tile >= pc.value_heads * tiles_per_head ||
+        pc.key_dim > 128u || pc.value_dim == 0u ||
+        (pc.value_dim % DS4_GDN_COL_TILE) != 0u)
+        return;
+
+    const uint head = tile / tiles_per_head;
+    const uint col = (tile % tiles_per_head) * DS4_GDN_COL_TILE + wave;
+    float s_shard[DS4_GDN_ROWS_PER_LANE];
+    gdn_col4_load_state(s_shard, head, col, lane);
+
+    for (uint block = 0u; block < pc.n_tokens; block += DS4_GDN_TOKEN_TILE) {
+        /* The producer is wave zero.  The real prefill contract uses
+         * n_tokens divisible by four; guard the final tile for the API. */
+        if (wave == 0u) {
+            for (uint tt = 0u; tt < DS4_GDN_TOKEN_TILE; ++tt) {
+                const uint token = block + tt;
+                if (token < pc.n_tokens) {
+                    const uint qk_head =
+                        (pc.qk_head_base + head) % pc.qk_heads;
+                    const uint q_base = token * pc.qk_heads * pc.key_dim +
+                                        qk_head * pc.key_dim;
+                    for (uint i = lane; i < pc.key_dim; i += 32u) {
+                        q_tile[tt][i] = pc.q.data[q_base + i];
+                        k_tile[tt][i] = pc.k.data[q_base + i];
+                    }
+                    const uint head_stride = pc.head_stride != 0u
+                        ? pc.head_stride : pc.value_heads;
+                    const uint ghead = pc.head_base + head;
+                    decay_tile[tt] =
+                        pc.decay.data[token * head_stride + ghead];
+                    beta_tile[tt] =
+                        pc.beta.data[token * head_stride + ghead];
+                    qk_tile[tt] = pc.qk_dot.data[token * pc.qk_heads + qk_head];
+                }
+            }
+        }
+        barrier();
+
+        for (uint tt = 0u; tt < DS4_GDN_TOKEN_TILE; ++tt) {
+            const uint token = block + tt;
+            if (token < pc.n_tokens) {
+                const float d = decay_tile[tt];
+                const float b = beta_tile[tt];
+                const uint head_stride = pc.head_stride != 0u
+                    ? pc.head_stride : pc.value_heads;
+                const uint ghead = pc.head_base + head;
+                const uint value_token_base =
+                    token * head_stride * pc.value_dim +
+                    ghead * pc.value_dim;
+                float kv_shard = 0.0f;
+                float qd_shard = 0.0f;
+                float k_reg[DS4_GDN_ROWS_PER_LANE];
+                float q_reg[DS4_GDN_ROWS_PER_LANE];
+                for (uint r = 0u; r < DS4_GDN_ROWS_PER_LANE; ++r) {
+                    const uint i = r * 32u + lane;
+                    k_reg[r] = (i < pc.key_dim) ? k_tile[tt][i] : 0.0f;
+                    q_reg[r] = (i < pc.key_dim) ? q_tile[tt][i] : 0.0f;
+                    const float sd = d * s_shard[r];
+                    kv_shard += sd * k_reg[r];
+                    qd_shard += sd * q_reg[r];
+                }
+                const float prediction = subgroupAdd(kv_shard);
+                const float q_dot_s_d = subgroupAdd(qd_shard);
+                const float delta =
+                    (pc.v.data[value_token_base + col] - prediction) * b;
+                for (uint r = 0u; r < DS4_GDN_ROWS_PER_LANE; ++r)
+                    s_shard[r] = d * s_shard[r] + k_reg[r] * delta;
+
+                const float sum = q_dot_s_d + qk_tile[tt] * delta;
+                pc.core.data[value_token_base + col] =
+                    sum / sqrt(float(pc.key_dim));
+            }
+        }
+        /* No producer may overwrite the tile until all four waves have
+         * completed the four ordered token updates. */
+        barrier();
+    }
+    gdn_col4_store_state(s_shard, head, col, lane);
+}

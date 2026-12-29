@@ -1,0 +1,137 @@
+// Four-row Q6_K x Q8_K kernel for Wave32/GFX11.
+//
+// Experimental Q6 weight-word view.  The promoted packed-activation
+// representation, rows4 execution, barriers, reduction, and dot path are
+// unchanged.  Only ql/qh are viewed as aligned dword chunks so four Q6
+// values for one dot are assembled from two word loads instead of byte
+// loads and repeated field reconstruction.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Layout-compatible view of the canonical 292-byte Q8_K block:
+// float d (4 B), 256 activation bytes (256 B), and bsums (32 B).
+struct block_q8_k_packed {
+    float d;
+    uint qs[64];
+    int16_t bsums[16];
+};
+
+// Q6_K is 210 bytes, which is not a multiple of the 4-byte alignment needed
+// by a dword-array member in std430.  Keep the native stride explicitly and
+// create typed views at byte addresses; this also handles the 2-byte offset
+// of every other Q6 block without inventing a padded model layout.
+layout(buffer_reference, std430) readonly buffer RefU8 { uint8_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) readonly buffer RefQ8KPacked {
+    block_q8_k_packed blocks[];
+};
+layout(buffer_reference, std430) buffer RefF32Out { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefU32 w;
+    RefQ8KPacked x;
+    RefF32Out dst;
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+shared uint sx_q_packed[64];
+shared uint sx_d_bits;
+
+float f16_bits(uint16_t bits) { return unpackFloat2x16(uint(bits)).x; }
+
+// Q6_K blocks are 210 bytes, so ql/qh dword slices are aligned for even
+// blocks and start at byte offset 2 for odd blocks.  Keep every physical
+// dword transaction aligned; only the two aligned source words are combined
+// when the native block offset is 2.  This is still the same packed-word
+// representation experiment, but avoids relying on an unaligned b32 BDA
+// access on the model buffer.
+uint q6_load_word(uint64_t addr) {
+    const uint64_t aligned = addr & ~uint64_t(3u);
+    const uint shift = uint((addr & 3ul) * 8ul);
+    const uint lo = RefU32(aligned).v[0];
+    if (shift == 0u)
+        return lo;
+    const uint hi = RefU32(aligned + 4ul).v[0];
+    return (lo >> shift) | (hi << (32u - shift));
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint cluster = lane >> 3u;
+    const uint group = lane & 7u;
+    const uint row = gl_WorkGroupID.x * 4u + cluster;
+    const uint tok = gl_WorkGroupID.y;
+    const bool row_valid = row < pc.out_dim && tok < pc.n_tok;
+    const uint blocks_per_row = pc.in_dim / 256u;
+    const uint row_base = row * blocks_per_row;
+    const uint x_base = tok * blocks_per_row;
+    float sumf = 0.0f;
+
+    for (uint block = 0u; block < blocks_per_row; block++) {
+        const uint xb = x_base + block;
+        if (lane == 0u) sx_d_bits = floatBitsToUint(pc.x.blocks[xb].d);
+
+        // Preserve the promoted packed Q8_K activation LDS path exactly.
+        sx_q_packed[lane] = pc.x.blocks[xb].qs[lane];
+        sx_q_packed[32u + lane] = pc.x.blocks[xb].qs[32u + lane];
+        barrier();
+
+        if (row_valid) {
+            const uint wb = row_base + block;
+            const uint64_t waddr = uint64_t(pc.w) + uint64_t(wb) * 210ul;
+            const float d = f16_bits(RefU16(waddr + 208ul).v[0]) *
+                            uintBitsToFloat(sx_d_bits);
+            const uint h = group >> 2u;
+            const uint qtr = group & 3u;
+            const uint ql_word_base = (h << 4u) + ((qtr & 1u) << 3u);
+            const uint qh_word_base = h << 3u;
+            int total = 0;
+            for (uint j = 0u; j < 32u; j += 4u) {
+                // QL stores the low four bits for qtr 0/1 and the high four
+                // bits for qtr 2/3.  QH contributes the two upper bits to
+                // each byte.  Both source slices are dword aligned.
+                const uint ql_word = q6_load_word(waddr +
+                    uint64_t((ql_word_base + (j >> 2u)) * 4u));
+                const uint qh_word = q6_load_word(waddr +
+                    uint64_t(128u + (qh_word_base + (j >> 2u)) * 4u));
+                const uint qlow = qtr < 2u
+                    ? ql_word & 0x0f0f0f0fu
+                    : (ql_word >> 4u) & 0x0f0f0f0fu;
+                const uint qhigh =
+                    ((qh_word >> (qtr * 2u)) & 0x03030303u) << 4u;
+                const uint qraw = qlow | qhigh;
+
+                // Q6 values are qraw - 32.  Apply the subtraction per byte
+                // without a carry crossing byte lanes; qraw is limited to
+                // six bits in every byte.
+                const uint qpack = (qraw ^ 0x20202020u) |
+                    ((~qraw & 0x20202020u) * 6u);
+                const uint xbits = sx_q_packed[(group * 32u + j) >> 2u];
+                const uint scale_index = (group * 32u + j) >> 4u;
+                total += int(int8_t(RefU8(waddr + 192ul +
+                                           uint64_t(scale_index)).v[0])) *
+                         dotPacked4x8EXT(int(qpack), int(xbits));
+            }
+            const int cluster_total = subgroupClusteredAdd(total, 8u);
+            if (group == 0u) sumf += d * float(cluster_total);
+        }
+        barrier();
+    }
+    if (row_valid && group == 0u)
+        pc.dst.data[tok * pc.out_dim + row] = sumf;
+}

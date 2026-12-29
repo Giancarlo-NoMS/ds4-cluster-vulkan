@@ -1,0 +1,105 @@
+// vk_matvec_q8_0_kslice_rr.comp — RR rows per wave variant of
+// vk_matvec_q8_0_kslice.comp.
+//
+// Same motivation as vk_matvec_q8_0_groups_rr.comp: the TP-EP decode leader
+// measures the shared-down k-slice at ~104 us/call for a 1024-block k
+// window (4.46 MB = 43 GB/s), well below the 109 GB/s roofline, because
+// each wave only runs 4 loop iterations.  RR rows per wave share the x
+// vec4 loads; the per-row lane mapping and subgroupAdd tree are unchanged
+// (bit-exact vs the baseline kernel on the same window).  RR is a
+// specialization constant; the host selects RR>1 only when out_dim % RR == 0.
+//
+// Grid: (out_dim/RR, n_tokens).
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+struct block_q8_0 {
+    uint16_t d;      // f16 scale bits (2 bytes)
+    int8_t   qs[32]; // 32 int8 values
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ8Blocks {
+    block_q8_0 blocks[];
+};
+
+layout(buffer_reference, std430) readonly buffer RefF32v4 {
+    vec4 data[];
+};
+
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefQ8Blocks w;        // weight base (row 0, k_off NOT applied here)
+    RefF32v4    x;        // x base (host already applied x_elem_off)
+    RefF32Out   dst;      // out base
+    uint ne00;            // k_cnt (loop bound, multiple of 32)
+    uint ne01;            // out_dim (rows)
+    uint n_tok;           // tokens in x / out
+    uint nb_full;         // blocks per FULL row (stride, full_in_dim/32)
+    uint k_off_blocks;    // k_off / 32 (block index of the window start)
+    uint x_stride;        // elements between token rows in x (full in_dim
+                          // for batch-of-rows, k_cnt for packed windows)
+} pc;
+
+layout(constant_id = 0) const uint RR = 1u;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint ix = lane / 4u;   // 0..7 block groups
+    const uint il = lane % 4u;   // 0..3 lanes within a group
+    const uint row0 = gl_WorkGroupID.x * RR;
+    const uint tok = gl_WorkGroupID.y;
+
+    if (row0 >= pc.ne01 || tok >= pc.n_tok) return;
+
+    const uint nb = pc.ne00 / 32u;                  // window blocks
+    const uint xrow = tok * pc.x_stride;            // token window base
+    const uint wbase = pc.k_off_blocks;             // + row * nb_full
+
+    float sumf[RR];
+    for (uint r = 0u; r < RR; r++) sumf[r] = 0.0f;
+
+    for (uint ib = ix; ib < nb; ib += 8u) {
+        const uint e0 = xrow + ib * 32u + il * 8u;   // element offset in x
+        const vec4 yl0 = pc.x.data[e0 / 4u];         // 128-bit loads
+        const vec4 yl1 = pc.x.data[e0 / 4u + 1u];
+
+        for (uint r = 0u; r < RR; r++) {
+            const uint row = row0 + r;
+            if (row >= pc.ne01) break;
+            const uint wr = wbase + row * pc.nb_full;
+            const int8_t q0 = pc.w.blocks[wr + ib].qs[il * 8u + 0u];
+            const int8_t q1 = pc.w.blocks[wr + ib].qs[il * 8u + 1u];
+            const int8_t q2 = pc.w.blocks[wr + ib].qs[il * 8u + 2u];
+            const int8_t q3 = pc.w.blocks[wr + ib].qs[il * 8u + 3u];
+            const int8_t q4 = pc.w.blocks[wr + ib].qs[il * 8u + 4u];
+            const int8_t q5 = pc.w.blocks[wr + ib].qs[il * 8u + 5u];
+            const int8_t q6 = pc.w.blocks[wr + ib].qs[il * 8u + 6u];
+            const int8_t q7 = pc.w.blocks[wr + ib].qs[il * 8u + 7u];
+
+            const float sumq = float(q0) * yl0.x + float(q1) * yl0.y +
+                               float(q2) * yl0.z + float(q3) * yl0.w +
+                               float(q4) * yl1.x + float(q5) * yl1.y +
+                               float(q6) * yl1.z + float(q7) * yl1.w;
+
+            const float d =
+                unpackFloat2x16(uint(pc.w.blocks[wr + ib].d)).x;
+            sumf[r] += sumq * d;
+        }
+    }
+
+    for (uint r = 0u; r < RR; r++) {
+        const uint row = row0 + r;
+        if (row >= pc.ne01) break;
+        const float tot = subgroupAdd(sumf[r]);
+        if (lane == 0u) pc.dst.data[tok * pc.ne01 + row] = tot;
+    }
+}

@@ -1,0 +1,53 @@
+// vk_mb_coopmat.comp — P6.6 cooperative-matrix probe (plan_ot.md §6):
+// f16 16x16x16 MFMA GEMM throughput vs the scalar FMA path the
+// attention kernels use. One wave per workgroup (32 lanes), each
+// workgroup computes `iters` 16x16x16 tile muls from f16 A/B buffers.
+//
+// Validation: A and B are filled with 1.0, so C = A*B has every element
+// 16.0. The last iteration's C tile is stored back to the c buffer and
+// the harness checks a workgroup's 256 f16s are ~16. The zeroing of
+// cmC per iteration keeps the math exact so the check is meaningful.
+//
+// GL_KHR_cooperative_matrix rev-2 syntax (VK_KHR_cooperative_matrix
+// revision 2, RADV gfx11): coopmat<type, scope, M, N, use> with
+// coopMatLoad/Store taking an element coordinate + row-major stride.
+
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_NV_explicit_typecast : require
+
+layout(buffer_reference, std430) readonly buffer RefF16 { float16_t v[]; };
+layout(buffer_reference, std430) buffer RefF16W { float16_t v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF16 a;        // f16 [tiles][16][16] row-major
+    RefF16 b;        // f16 [tiles][16][16] row-major
+    RefF16W c;       // f16 [tiles][16][16] row-major (result of last it)
+    uint tiles;      // number of tiles in the ring (>= workgroups)
+    uint iters;      // tile muls per workgroup
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> cmA;
+coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> cmB;
+coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cmC;
+
+void main() {
+    const uint wg = gl_WorkGroupID.x;
+    const uint t = wg;   /* hot tile: A/B stay in L1 across iterations */
+    for (uint it = 0u; it < pc.iters; it++) {
+        const uint off = t * 256u;
+        coopMatLoad(cmA, pc.a.v, off, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(cmB, pc.b.v, off, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        cmC = coopmat<float16_t, gl_ScopeSubgroup, 16, 16,
+                      gl_MatrixUseAccumulator>(0.0hf);
+        cmC = coopMatMulAdd(cmA, cmB, cmC);
+        coopMatStore(cmC, pc.c.v, off, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+}

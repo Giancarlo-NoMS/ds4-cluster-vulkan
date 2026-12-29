@@ -1,0 +1,62 @@
+// vk_qwen_moe_tile_build_q8.comp — Qwen T4 tile descriptors from the
+// expert-major rowlist offsets (AUDIT-2026-10-07 §8 campanha #2).
+//
+// Consumes the u32 offsets[n_owned+1] produced by
+// vk_qwen_moe_gather_rowlist (entries of one expert are contiguous, in
+// (token,slot) discovery order) and writes, per expert, ceil(count/4) tiles:
+//   tile_count[0] = ntiles
+//   for tile k of expert e: tile_expert[k] = e
+//                           tile_entry0[k] = offsets[e] + 4*k
+// Single 512-thread workgroup: per-expert tile count, inclusive
+// Hillis-Steele scan, then the scatter.  n_owned <= 512 (Qwen 512 experts /
+// 256 per rank under EP).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(buffer_reference, std430) readonly buffer RefU32In { uint v[]; };
+layout(buffer_reference, std430) buffer RefU32 { uint v[]; };
+
+/* 36 B push-constant payload (40 B C struct with tail padding).
+ * MUST match qwen_moe_tile_args_t. */
+layout(push_constant, std430) uniform PC {
+    RefU32In offsets;    /* u32 [n_owned + 1] */
+    RefU32 tile_expert;  /* u32 [n_pairs] (ntiles <= n_pairs) */
+    RefU32 tile_entry0;  /* u32 [n_pairs] */
+    RefU32 tile_count;   /* u32 [1] */
+    uint n_owned;
+} pc;
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+shared uint sh[512];
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    if (t < pc.n_owned) {
+        const uint c = pc.offsets.v[t + 1u] - pc.offsets.v[t];
+        sh[t] = (c + 3u) >> 2u;
+    } else {
+        sh[t] = 0u;
+    }
+    barrier();
+    /* inclusive scan (same pattern as the gather rowlist scan) */
+    for (uint step = 1u; step < 512u; step <<= 1u) {
+        const uint add = t >= step ? sh[t - step] : 0u;
+        barrier();
+        sh[t] += add;
+        barrier();
+    }
+    if (t == 0u) pc.tile_count.v[0] = sh[511u];
+    if (t < pc.n_owned) {
+        const uint base = t == 0u ? 0u : sh[t - 1u];
+        const uint count = sh[t] - base;
+        const uint off = pc.offsets.v[t];
+        for (uint k = 0u; k < count; k++) {
+            pc.tile_expert.v[base + k] = t;
+            pc.tile_entry0.v[base + k] = off + 4u * k;
+        }
+    }
+}

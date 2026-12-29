@@ -1,0 +1,31 @@
+// Qwen4Exp HC combine.
+// out[stream,d] = residual[stream,d] + block[d] *
+//                 2 / (1 + exp(-inject[stream] / n_hc))
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float data[]; };
+layout(buffer_reference, std430) buffer RefF32W { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 residual;
+    RefF32 block;
+    RefF32 inject;
+    RefF32W dst;
+    uint n_embd;
+    uint n_hc;
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint index = gl_GlobalInvocationID.x;
+    const uint total = pc.n_embd * pc.n_hc;
+    if (index >= total) return;
+    const uint stream = index / pc.n_embd;
+    const uint d = index - stream * pc.n_embd;
+    const float scale = 2.0f /
+        (1.0f + exp(-pc.inject.data[stream] / float(pc.n_hc)));
+    pc.dst.data[index] = pc.residual.data[index] +
+                         pc.block.data[d] * scale;
+}

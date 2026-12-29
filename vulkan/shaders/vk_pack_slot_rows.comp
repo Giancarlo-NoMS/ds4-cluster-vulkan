@@ -1,0 +1,46 @@
+// vk_pack_slot_rows.comp — gather n_rows rows of `width` f32 elements from a
+// [n_slots][slot_cap][width] slot buffer into a contiguous [n_rows][n_slots]
+// [width] output. Mirrors Metal's ds4_gpu_pack_slot_rows_f32_tensor (3-D
+// strided copy): out[(r*n_slots + s)*width + e] = slots[(s*slot_cap + r)*width
+// + e]. Used by the DSpark/MTP stage0 target-hidden pack
+// (metal_graph_pack_dspark_target_hidden_batch).
+//
+// Flat 1-D kernel: one element per invocation.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(buffer_reference, std430) readonly  buffer RefF32  { float v[]; };
+layout(buffer_reference, std430) writeonly buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 slots;    // [n_slots][slot_cap][width] f32
+    RefF32W dst;     // [n_rows][n_slots][width] f32
+    uint width;
+    uint n_rows;
+    uint n_slots;
+    uint slot_cap;
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint w = pc.width;
+    const uint64_t total_ui = uint64_t(w) * uint64_t(pc.n_rows) *
+                              uint64_t(pc.n_slots);
+    if (total_ui == 0ul) return;
+    const uint64_t x = uint64_t(gl_GlobalInvocationID.x);
+    const uint64_t step = uint64_t(gl_WorkGroupSize.x) * uint64_t(gl_NumWorkGroups.x);
+    if (step == 0u) return;
+    for (uint64_t g = x; g < total_ui; g += step) {
+        const uint64_t block = g / uint64_t(w);
+        const uint64_t element = g - block * uint64_t(w);
+        const uint64_t r = block / uint64_t(pc.n_slots);
+        const uint64_t s = block - r * uint64_t(pc.n_slots);
+        const uint dst_i = uint(g);
+        const uint src_i = uint((s * uint64_t(pc.slot_cap) + r) *
+                                uint64_t(w) + element);
+        pc.dst.v[dst_i] = pc.slots.v[src_i];
+    }
+}

@@ -1,0 +1,43 @@
+// vk_qwen_attention_selected_kv_gather.comp — selected-K/V gather.
+//
+// Copies the exact packed BF16 K/V rows named by selected[] into
+// [selected_slot][kv_head][head_dim] scratch.  It preserves BF16 bits and
+// selected order for the validated long-context decode path.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) readonly buffer RefU32In { uint v[]; };
+layout(buffer_reference, std430) buffer RefU32 { uint v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefU32In raw_key;
+    RefU32In raw_value;
+    RefU32In selected;
+    RefU32 compact_key;
+    RefU32 compact_value;
+    uint n_selected;
+    uint n_head_kv;
+    uint head_dim;
+} pc;
+
+// A K/V row is 256 BF16 = 128 packed u32 words.  One workgroup owns one
+// selected row and KV head, giving coalesced 32-bit transactions.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint row_kv = gl_WorkGroupID.x;
+    const uint slot = row_kv / pc.n_head_kv;
+    const uint kv_head = row_kv % pc.n_head_kv;
+    const uint word = gl_LocalInvocationID.x;
+    if (slot >= pc.n_selected || kv_head >= pc.n_head_kv ||
+        pc.head_dim != 256u)
+        return;
+
+    const uint cell = pc.selected.v[slot];
+    const uint words_per_head = pc.head_dim / 2u;
+    const uint raw_base = (cell * pc.n_head_kv + kv_head) * words_per_head;
+    const uint compact_base = (slot * pc.n_head_kv + kv_head) * words_per_head;
+    pc.compact_key.v[compact_base + word] = pc.raw_key.v[raw_base + word];
+    pc.compact_value.v[compact_base + word] = pc.raw_value.v[raw_base + word];
+}

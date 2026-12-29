@@ -1,0 +1,191 @@
+// vk_moe_sum6_rowlist.comp — ROWLISTS v2 (AUDIT-2026-08-18 §6.3, v2a):
+// Q2_K down projection SPLIT into per-entry partials + deterministic
+// per-token combine, consuming the expert-major entries emitted by
+// vk_moe_gather_rowlist.comp. The down rows are read ~1x from DRAM
+// (entries grouped by expert -> L2 reuse) instead of 1x per (token,slot):
+// 5.8 -> ~0.6 GB/layer (the remaining I1 half; phase 2 of P2).
+//
+// Two micro-dispatches, one pipeline:
+//   mode 0 (grid (row_groups, n_entries)): one workgroup per ENTRY. The
+//     body is IDENTICAL to vk_moe_sum6.comp (same lane map, same Q2_K
+//     block math, same fp32 accumulation) minus the slot loop and the
+//     selected/tp resolution (the entry already carries token/slot/expo
+//     owned+local). Writes down_slots[entry][row] = subgroupAdd(sumf[row]).
+//   mode 1 (grid (ceil(ne0/64), n_tokens)): one workgroup per TOKEN.
+//     Each lane owns one output row and sums its <= n_expert slots IN
+//     SLOT ORDER via entry_of[token*n_expert+slot] (0xFFFFFFFF = absent)
+//     -> deterministic (replay-safe), same slot-major order as the
+//     un-split sum6; adds the shared-expert addend and writes out.
+//
+// FP note (phase-2 gate 2e-3, NOT bit-exact): the un-split sum6
+// accumulates per-lane across (slot, block) then subgroupAdds ONCE;
+// this v2a subgroupAdds PER ENTRY then combines slot totals. Same
+// per-block math, different reduce order -> expected drift <= 2e-3 rel.
+// mode 0 is still a BARRIER-ordered dispatch before mode 1 (the
+// ds4_vk_dispatch full barrier covers down_slots visibility).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_NV_explicit_typecast : require
+#extension GL_GOOGLE_include_directive : require
+
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefU8 { uint8_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+
+/* 108 B push constants. MUST match sum_rl_args_t in ds4_vulkan.c. */
+layout(push_constant, std430) uniform PC {
+    uint64_t down_base;  /* device address VALUE of expert 0's down rows */
+    RefF32 mid;          /* f32 [n_tokens][n_expert][mid_dim] */
+    uint64_t mid_raw;    /* raw address of mid (unused; pointer-family) */
+    RefF32W down_slots;  /* f32 [n_pairs][out_dim] (mode 0 W, mode 1 R) */
+    RefF32W dst;         /* f32 [n_tokens][out_dim] (mode 1 W) */
+    RefU32 entries;      /* u32x4 [n_entries] {token, slot, expo, wbits} */
+    RefU32 offsets;      /* u32 [n_owned+1]; offsets[n_owned] = n_entries */
+    RefU32 entry_of;     /* u32 [n_tokens*n_expert] entry idx/0xFFFFFFFF */
+    uint64_t addend;     /* shared-expert addend (0 = none) */
+    uint ne00;           /* mid dim (2048) */
+    uint ne0;            /* out dim (4096) */
+    uint nb01;           /* down row bytes (84 * ne00/256) */
+    uint nb02;           /* down expert bytes (expert stride) */
+    uint mid_row_bytes;  /* mid_dim * 4 */
+    uint mid_token_bytes; /* n_expert * mid_dim * 4 */
+    uint n_tokens;
+    uint n_expert;       /* slots per token (top-k) */
+    uint n_owned;        /* offsets[0..n_owned] (<= 256) */
+    uint mode;           /* 0 = per-entry partial, 1 = per-token combine */
+} pc;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const uint INVALID = 0xFFFFFFFFu;
+
+void main() {
+    if (pc.mode == 0u) {
+        /* grid (row_groups, n_entries): x = row_group (the entry's down
+         * rows stream contiguously), y = entry. NR0=16 = 32 rows/WG:
+         * cuts the mid re-read per (entry,row_group) from 512 to 128
+         * reads/entry (mid was 9.2 GB/layer — the sum6's x-analog). */
+        const uint entry = gl_WorkGroupID.y;
+        const uint r0 = gl_WorkGroupID.x;
+        const uint lane = gl_SubgroupInvocationID;
+        const uint sg = gl_SubgroupID;
+
+        /* upper-bound grid (grid.x = n_pairs); real count at the end of
+         * the offsets scan. */
+        if (entry >= pc.offsets.v[pc.n_owned]) return;
+
+        const uint token = pc.entries.v[entry * 4u + 0u];
+        const uint slot  = pc.entries.v[entry * 4u + 1u];
+        const uint expo  = pc.entries.v[entry * 4u + 2u]; /* local/owned */
+
+        const uint NSG = 2u;
+        const uint NR0 = 16u;   /* 32 rows/WG (see header comment) */
+        const uint first_row = (r0 * NSG + sg) * NR0;
+        const uint nb = pc.ne00 / 256u;         /* Q2_K blocks per row */
+        const uint nb01_16 = pc.nb01 / 2u;      /* u16 row stride */
+        const uint mid_stride = pc.mid_row_bytes / 4u;
+        const uint mid_base = token * (pc.mid_token_bytes / 4u) +
+                              slot * mid_stride;
+
+        const uint ix = lane / 8u;
+        const uint it = lane % 8u;
+        const uint iq = it / 4u;
+        const uint ir = it % 4u;
+        const uint is = (8u * ir) / 16u;
+
+        float sumf[16] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                          0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+
+        const uint64_t dbase = pc.down_base + uint64_t(expo) * pc.nb02 +
+                               (uint64_t)first_row * pc.nb01;
+        const uint ybase = mid_base;
+
+        for (uint ib = ix; ib < nb; ib += 4u) {
+            float yl[32];
+            float sumy[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            const uint y4 = ybase + ib * 256u + 128u * iq + 8u * ir;
+            for (uint i = 0u; i < 8u; ++i) {
+                yl[i + 0u] = pc.mid.v[y4 + i + 0u];  sumy[0] += yl[i + 0u];
+                yl[i + 8u] = pc.mid.v[y4 + i + 32u]; sumy[1] += yl[i + 8u];
+                yl[i + 16u] = pc.mid.v[y4 + i + 64u]; sumy[2] += yl[i + 16u];
+                yl[i + 24u] = pc.mid.v[y4 + i + 96u]; sumy[3] += yl[i + 24u];
+            }
+
+            const uint64_t blk = dbase + (uint64_t)ib * 84u;
+            const uint sc_off = 8u * iq + is;         /* u8 in scales[16] */
+            const uint qs_off = 16u * iq + 4u * ir;   /* u16 in qs[64] */
+            RefU8 sc_ref = RefU8(blk);
+            RefU16 qs_ref = RefU16(blk + 16u);
+            RefU16 dh_ref = RefU16(blk + 80u);
+
+            for (uint row = 0u; row < NR0; row++) {
+                if (first_row + row < pc.ne0) {
+                    float acc1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                    float acc2[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                    for (uint i = 0u; i < 8u; i += 2u) {
+                        const uint q = uint(qs_ref.v[qs_off + i / 2u]);
+                        acc1[0] += yl[i + 0u] * float(q & 0x0003u);
+                        acc2[0] += yl[i + 1u] * float(q & 0x0300u);
+                        acc1[1] += yl[i + 8u] * float(q & 0x000cu);
+                        acc2[1] += yl[i + 9u] * float(q & 0x0c00u);
+                        acc1[2] += yl[i + 16u] * float(q & 0x0030u);
+                        acc2[2] += yl[i + 17u] * float(q & 0x3000u);
+                        acc1[3] += yl[i + 24u] * float(q & 0x00c0u);
+                        acc2[3] += yl[i + 25u] * float(q & 0xc000u);
+                    }
+                    const float dall = float(unpackFloat2x16(uint(dh_ref.v[0])).x);
+                    const float dmin = float(unpackFloat2x16(uint(dh_ref.v[1])).x) *
+                                       (1.0f / 16.0f);
+                    sumf[row] += dall *
+                        ((acc1[0] + (1.0f / 256.0f) * acc2[0]) * float(sc_ref.v[sc_off + 0u] & 0x0fu) * (1.0f / 1.0f) +
+                         (acc1[1] + (1.0f / 256.0f) * acc2[1]) * float(sc_ref.v[sc_off + 2u] & 0x0fu) * (1.0f / 4.0f) +
+                         (acc1[2] + (1.0f / 256.0f) * acc2[2]) * float(sc_ref.v[sc_off + 4u] & 0x0fu) * (1.0f / 16.0f) +
+                         (acc1[3] + (1.0f / 256.0f) * acc2[3]) * float(sc_ref.v[sc_off + 6u] & 0x0fu) * (1.0f / 64.0f)) -
+                        dmin * (sumy[0] * float(sc_ref.v[sc_off + 0u] & 0xf0u) +
+                                sumy[1] * float(sc_ref.v[sc_off + 2u] & 0xf0u) +
+                                sumy[2] * float(sc_ref.v[sc_off + 4u] & 0xf0u) +
+                                sumy[3] * float(sc_ref.v[sc_off + 6u] & 0xf0u));
+                }
+
+                /* advance to the next row of this block */
+                sc_ref = RefU8(blk + (uint64_t)(row + 1u) * pc.nb01);
+                qs_ref = RefU16(blk + 16u + (uint64_t)(row + 1u) * pc.nb01);
+                dh_ref = RefU16(blk + 80u + (uint64_t)(row + 1u) * pc.nb01);
+            }
+        }
+
+        const uint out_base = entry * pc.ne0;
+        for (uint row = 0u; row < NR0 && first_row + row < pc.ne0; ++row) {
+            const float sum_all = subgroupAdd(sumf[row]);
+            if (lane == 0u)
+                pc.down_slots.v[out_base + first_row + row] = sum_all;
+        }
+    } else {
+        /* mode 1: per-token combine (ONE lane per output row; serial
+         * slot-order sum -> deterministic, replay-safe). */
+        const uint token = gl_WorkGroupID.y;
+        const uint row = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+        if (row >= pc.ne0) return;
+
+        float acc = 0.0f;
+        const uint tslot = token * pc.n_expert;
+        for (uint s = 0u; s < pc.n_expert; ++s) {
+            const uint e = pc.entry_of.v[tslot + s];
+            if (e == INVALID) continue;
+            acc += pc.down_slots.v[e * pc.ne0 + row];
+        }
+        if (pc.addend != 0ul)
+            acc += RefF32(pc.addend).v[token * pc.ne0 + row];
+        pc.dst.v[token * pc.ne0 + row] = acc;
+    }
+}

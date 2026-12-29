@@ -1,0 +1,103 @@
+// vk_matvec_iq3_xxs_q8_k.comp — IQ3_XXS weights × Q8_K activations.
+//
+// The real Qwen4Exp checkpoint has a small set of IQ3_XXS routed layers in
+// addition to the IQ2_XS majority. This is the activation-quantized sibling
+// of vk_matvec_iq3_xxs.comp and mirrors ds4_vec_dot_iq3_xxs_q8_K().
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_GOOGLE_include_directive : require
+
+struct block_iq3_xxs {
+    uint16_t d;
+    uint8_t qs[96];
+};
+
+struct block_q8_k {
+    float d;
+    int8_t qs[256];
+    int16_t bsums[16];
+};
+
+layout(buffer_reference, std430) readonly buffer RefIQ3XXS {
+    block_iq3_xxs blocks[];
+};
+layout(buffer_reference, std430) readonly buffer RefQ8K {
+    block_q8_k blocks[];
+};
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefIQ3XXS w;
+    RefQ8K x;
+    RefF32Out dst;
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+#include "iq3xxs_tables.inc"
+
+float f16_bits(uint16_t bits) {
+    return unpackFloat2x16(uint(bits)).x;
+}
+
+uint iq3xxs_signs(uint sign_code) {
+    return sign_code ^ ((bitCount(sign_code) & 1u) << 7u);
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.x;
+    const uint tok = gl_WorkGroupID.y;
+    if (row >= pc.out_dim || tok >= pc.n_tok) return;
+
+    const uint blocks_per_row = pc.in_dim / 256u;
+    const uint row_block = row * blocks_per_row;
+    const uint x_block = tok * blocks_per_row;
+    const uint group = lane >> 3u;
+    const uint sublane = lane & 7u;
+
+    float sumf = 0.0f;
+    for (uint block = 0u; block < blocks_per_row; block++) {
+        const block_iq3_xxs wb = pc.w.blocks[row_block + block];
+        const block_q8_k xb = pc.x.blocks[x_block + block];
+        const float scale_d = f16_bits(wb.d) * xb.d;
+        int block_sum = 0;
+        for (uint ib32 = 0u; ib32 < 8u; ib32++) {
+            const uint gas_offset = 64u + ib32 * 4u;
+            const uint aux = uint(wb.qs[gas_offset + 0u]) |
+                             (uint(wb.qs[gas_offset + 1u]) << 8u) |
+                             (uint(wb.qs[gas_offset + 2u]) << 16u) |
+                             (uint(wb.qs[gas_offset + 3u]) << 24u);
+            const int ls = int(2u * (aux >> 28u) + 1u);
+            const uint grid_index = ib32 * 8u + group * 2u +
+                                    (sublane >= 4u ? 1u : 0u);
+            const uint grid = IQ3XXS_GRID[uint(wb.qs[grid_index])];
+            const uint q = (grid >> (8u * (sublane & 3u))) & 255u;
+            const uint sign_code = (aux >> (7u * group)) & 127u;
+            const uint signs = iq3xxs_signs(sign_code);
+            const int signed_q = (signs & (1u << sublane)) != 0u
+                ? -int(q) : int(q);
+            const uint value = ib32 * 32u + lane;
+            const int weighted = signed_q * int(xb.qs[value]);
+            const int sum32 = subgroupAdd(weighted);
+            if (lane == 0u) block_sum += sum32 * ls;
+        }
+        if (lane == 0u) sumf += scale_d * float(block_sum);
+    }
+
+    if (lane == 0u)
+        pc.dst.data[tok * pc.out_dim + row] = sumf * 0.25f;
+}

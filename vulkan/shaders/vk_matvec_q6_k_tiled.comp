@@ -1,0 +1,121 @@
+// vk_matvec_q6_k_tiled.comp — token-tiled Q6_K matvec for F32 activations.
+// One wave computes two output rows for up to 32 tokens and reuses each
+// decoded weight block across the token tile.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+struct block_q6_k {
+    uint8_t ql[128];
+    uint8_t qh[64];
+    int8_t scales[16];
+    uint16_t d;
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ6K {
+    block_q6_k blocks[];
+};
+layout(buffer_reference, std430) readonly buffer RefF32 {
+    vec4 data[];
+};
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefQ6K w;
+    RefF32 x;
+    RefF32Out dst;
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+float f16_bits(uint16_t bits) {
+    return unpackFloat2x16(uint(bits)).x;
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row0 = gl_WorkGroupID.x * 2u;
+    const uint row1 = row0 + 1u;
+    const uint tile = gl_WorkGroupID.y;
+    const uint t0 = tile * 32u;
+    if (row0 >= pc.out_dim || t0 >= pc.n_tok) return;
+    const bool has_row1 = row1 < pc.out_dim;
+    const uint n_tok = min(pc.n_tok - t0, 32u);
+    const uint blocks_per_row = pc.in_dim / 256u;
+
+    float acc[64];
+    for (uint t = 0u; t < 64u; t++) acc[t] = 0.0f;
+
+    for (uint block = 0u; block < blocks_per_row; block++) {
+        const block_q6_k b0 = pc.w.blocks[row0 * blocks_per_row + block];
+        block_q6_k b1;
+        if (has_row1)
+            b1 = pc.w.blocks[row1 * blocks_per_row + block];
+        const float d0 = f16_bits(b0.d);
+        const float d1 = has_row1 ? f16_bits(b1.d) : 0.0f;
+
+        float coeff0[8];
+        float coeff1[8];
+        uint index = 0u;
+        for (uint half_idx = 0u; half_idx < 2u; half_idx++) {
+            for (uint quarter = 0u; quarter < 4u; quarter++) {
+                const uint within = quarter & 1u;
+                const uint ql_base = half_idx * 64u + within * 32u;
+                const uint qh_base = half_idx * 32u;
+                const uint qh_shift = quarter * 2u;
+                const uint scale_base = half_idx * 8u + quarter * 2u;
+                const uint low0 = quarter < 2u
+                    ? (uint(b0.ql[ql_base + lane]) & 15u)
+                    : ((uint(b0.ql[ql_base + lane]) >> 4u) & 15u);
+                const uint high0 = (uint(b0.qh[qh_base + lane]) >> qh_shift) & 3u;
+                const int q0 = int(low0 | (high0 << 4u)) - 32;
+                const int sc0 = int(b0.scales[scale_base + lane / 16u]);
+                coeff0[index] = d0 * float(sc0 * q0);
+                if (has_row1) {
+                    const uint low1 = quarter < 2u
+                        ? (uint(b1.ql[ql_base + lane]) & 15u)
+                        : ((uint(b1.ql[ql_base + lane]) >> 4u) & 15u);
+                    const uint high1 = (uint(b1.qh[qh_base + lane]) >> qh_shift) & 3u;
+                    const int q1 = int(low1 | (high1 << 4u)) - 32;
+                    const int sc1 = int(b1.scales[scale_base + lane / 16u]);
+                    coeff1[index] = d1 * float(sc1 * q1);
+                }
+                index++;
+            }
+        }
+
+        for (uint t = 0u; t < n_tok; t++) {
+            for (uint half_idx = 0u; half_idx < 2u; half_idx++) {
+                for (uint quarter = 0u; quarter < 4u; quarter++) {
+                    const uint index = half_idx * 4u + quarter;
+                    const uint e = (t0 + t) * pc.in_dim + block * 256u +
+                                   half_idx * 128u + quarter * 32u + lane;
+                    const float xv = pc.x.data[e / 4u][e & 3u];
+                    acc[t] += coeff0[index] * xv;
+                    if (has_row1)
+                        acc[32u + t] += coeff1[index] * xv;
+                }
+            }
+        }
+    }
+
+    for (uint t = 0u; t < n_tok; t++) {
+        const float s0 = subgroupAdd(acc[t]);
+        if (lane == 0u) pc.dst.data[(t0 + t) * pc.out_dim + row0] = s0;
+        if (has_row1) {
+            const float s1 = subgroupAdd(acc[32u + t]);
+            if (lane == 0u) pc.dst.data[(t0 + t) * pc.out_dim + row1] = s1;
+        }
+    }
+}

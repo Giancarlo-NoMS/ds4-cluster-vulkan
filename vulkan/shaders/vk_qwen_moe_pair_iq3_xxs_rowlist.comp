@@ -1,0 +1,142 @@
+// vk_qwen_moe_pair_iq3_xxs_rowlist.comp — expert-major Qwen gate/up.
+// Math follows vk_matvec_iq3_xxs_q8_k_selected.comp; only the routing
+// work-item order changes. Outputs remain token-major for the existing
+// SwiGLU/Q8_0/down stages.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_GOOGLE_include_directive : require
+
+struct block_iq3_xxs {
+    uint16_t d;
+    uint8_t qs[96];
+};
+
+struct block_q8_k {
+    float d;
+    int8_t qs[256];
+    int16_t bsums[16];
+};
+
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefIQ3XXS { block_iq3_xxs blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefQ8K { block_q8_k blocks[]; };
+layout(buffer_reference, std430) buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+
+/* 88 B push constants. MUST match qwen_moe_rl_pair_args_t. */
+layout(push_constant, std430) uniform PC {
+    RefU64 gate_bases;
+    RefU64 up_bases;
+    RefQ8K x;
+    RefF32 dst_gate;
+    RefF32 dst_up;
+    RefU32 entries;
+    RefU32 offsets;
+    uint gate_row_bytes;
+    uint up_row_bytes;
+    uint in_dim;
+    uint out_dim;
+    uint n_slots;
+    uint n_tokens;
+    uint n_total_experts;
+    uint n_owned;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+#include "iq3xxs_tables.inc"
+
+float f16_bits(uint16_t bits) {
+    return unpackFloat2x16(uint(bits)).x;
+}
+
+uint iq3xxs_signs(uint sign_code) {
+    return sign_code ^ ((bitCount(sign_code) & 1u) << 7u);
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.x;
+    const uint entry_i = gl_WorkGroupID.y;
+    if (row >= pc.out_dim || entry_i >= pc.offsets.v[pc.n_owned]) return;
+
+    const uint token = pc.entries.v[entry_i * 4u + 0u];
+    const uint slot = pc.entries.v[entry_i * 4u + 1u];
+    const uint expert = pc.entries.v[entry_i * 4u + 2u];
+    if (token >= pc.n_tokens || slot >= pc.n_slots ||
+        expert >= pc.n_total_experts) return;
+
+    const uint blocks_per_row = pc.in_dim / 256u;
+    const uint x_block = token * blocks_per_row;
+    const uint group = lane >> 3u;
+    const uint sublane = lane & 7u;
+    const uint64_t gate_row = pc.gate_bases.v[expert] +
+        uint64_t(row) * pc.gate_row_bytes;
+    const uint64_t up_row = pc.up_bases.v[expert] +
+        uint64_t(row) * pc.up_row_bytes;
+
+    float sumg = 0.0f;
+    float sumu = 0.0f;
+    for (uint block = 0u; block < blocks_per_row; block++) {
+        const block_iq3_xxs gb =
+            RefIQ3XXS(gate_row + uint64_t(block) * 98u).blocks[0];
+        const block_iq3_xxs ub =
+            RefIQ3XXS(up_row + uint64_t(block) * 98u).blocks[0];
+        const block_q8_k xb = pc.x.blocks[x_block + block];
+        const float scale_g = f16_bits(gb.d) * xb.d;
+        const float scale_u = f16_bits(ub.d) * xb.d;
+        int block_g = 0;
+        int block_u = 0;
+        for (uint ib32 = 0u; ib32 < 8u; ib32++) {
+            const uint gas = 64u + ib32 * 4u;
+            const uint aux_g = uint(gb.qs[gas + 0u]) |
+                               (uint(gb.qs[gas + 1u]) << 8u) |
+                               (uint(gb.qs[gas + 2u]) << 16u) |
+                               (uint(gb.qs[gas + 3u]) << 24u);
+            const uint aux_u = uint(ub.qs[gas + 0u]) |
+                               (uint(ub.qs[gas + 1u]) << 8u) |
+                               (uint(ub.qs[gas + 2u]) << 16u) |
+                               (uint(ub.qs[gas + 3u]) << 24u);
+            const int ls_g = int(2u * (aux_g >> 28u) + 1u);
+            const int ls_u = int(2u * (aux_u >> 28u) + 1u);
+            const uint grid_index = ib32 * 8u + group * 2u +
+                                    (sublane >= 4u ? 1u : 0u);
+            const uint grid_g = IQ3XXS_GRID[uint(gb.qs[grid_index])];
+            const uint grid_u = IQ3XXS_GRID[uint(ub.qs[grid_index])];
+            const uint qg = (grid_g >> (8u * (sublane & 3u))) & 255u;
+            const uint qu = (grid_u >> (8u * (sublane & 3u))) & 255u;
+            const uint signs_g = iq3xxs_signs((aux_g >> (7u * group)) & 127u);
+            const uint signs_u = iq3xxs_signs((aux_u >> (7u * group)) & 127u);
+            const int signed_g = (signs_g & (1u << sublane)) != 0u
+                ? -int(qg) : int(qg);
+            const int signed_u = (signs_u & (1u << sublane)) != 0u
+                ? -int(qu) : int(qu);
+            const uint value = ib32 * 32u + lane;
+            const int dot_g = signed_g * int(xb.qs[value]);
+            const int dot_u = signed_u * int(xb.qs[value]);
+            const int sum32_g = subgroupAdd(dot_g);
+            const int sum32_u = subgroupAdd(dot_u);
+            if (lane == 0u) {
+                block_g += sum32_g * ls_g;
+                block_u += sum32_u * ls_u;
+            }
+        }
+        if (lane == 0u) {
+            sumg += scale_g * float(block_g);
+            sumu += scale_u * float(block_u);
+        }
+    }
+
+    if (lane == 0u) {
+        const uint dst = (token * pc.n_slots + slot) * pc.out_dim + row;
+        pc.dst_gate.v[dst] = sumg * 0.25f;
+        pc.dst_up.v[dst] = sumu * 0.25f;
+    }
+}

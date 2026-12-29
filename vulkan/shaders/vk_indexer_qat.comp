@@ -1,0 +1,83 @@
+// vk_indexer_qat.comp — indexer query Hadamard transform + FP4 (E2M1FN)
+// round-trip, mirror of Metal kernel_dsv4_indexer_hadamard_fp4_f32:
+// 1) in-place Walsh-Hadamard butterfly over 128 elements (ggml stride
+//    pattern), 2) v = y * 1/sqrt(128), 3) per-32-block max |v| with the
+//    tiny floor, power-of-two scale, E2M1 grid round-trip (RNE tie to
+//    even). One workgroup of 128 threads per row.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32W x;      // f32 [n_rows][head_dim]
+    uint n_rows;
+    uint head_dim;  // 128
+    uint pad0, pad1;
+} pc;
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+shared float vals[128];
+shared float absbuf[128];
+
+const float E2M1_VALUES[8] = float[](0.0f, 0.5f, 1.0f, 1.5f,
+                                     2.0f, 3.0f, 4.0f, 6.0f);
+
+float e2m1fn_dequant(float x) {
+    const float sign = x < 0.0f ? -1.0f : 1.0f;
+    const float ax = min(abs(x), 6.0f);
+    int best = 0;
+    float best_diff = abs(ax - E2M1_VALUES[0]);
+    for (int i = 1; i < 8; i++) {
+        const float diff = abs(ax - E2M1_VALUES[i]);
+        if (diff < best_diff ||
+            (diff == best_diff && (i & 1) == 0 && (best & 1) != 0)) {
+            best = i;
+            best_diff = diff;
+        }
+    }
+    return sign * E2M1_VALUES[best];
+}
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    if (row >= pc.n_rows || pc.head_dim != 128u || tid >= 128u) return;
+
+    vals[tid] = pc.x.v[row * 128u + tid];
+    barrier();
+
+    for (uint stride = 1u; stride < 128u; stride <<= 1u) {
+        if ((tid & stride) == 0u) {
+            const uint base = (tid & ~(2u * stride - 1u)) +
+                              (tid & (stride - 1u));
+            const float a = vals[base];
+            const float b = vals[base + stride];
+            vals[base] = a + b;
+            vals[base + stride] = a - b;
+        }
+        barrier();
+    }
+
+    const float v = vals[tid] * 0.08838834764831845f;  /* 1/sqrt(128) */
+    const uint block = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint block_base = block * 32u;
+    absbuf[tid] = abs(v);
+    barrier();
+
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) {
+            absbuf[block_base + lane] = max(absbuf[block_base + lane],
+                                            absbuf[block_base + lane + stride]);
+        }
+        barrier();
+    }
+
+    const float amax = max(absbuf[block_base], 7.052966104933725e-38f);
+    const float scale = exp2(ceil(log2(amax / 6.0f)));
+    pc.x.v[row * 128u + tid] = e2m1fn_dequant(clamp(v / scale, -6.0f, 6.0f)) *
+                               scale;
+}

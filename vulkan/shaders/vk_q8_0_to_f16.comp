@@ -1,0 +1,33 @@
+// vk_q8_0_to_f16.comp — dequantiza pesos Q8_0 (34 B por bloco de 32) para
+// f16 row-major.  Usado pelo caminho coopmat (rank 13) em scratch por
+// chamada: mesmo valor q*d do kernel escalar, arredondado para f16.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+layout(buffer_reference, std430) readonly buffer RefU8 { uint8_t v[]; };
+layout(buffer_reference, std430) buffer RefF16W { float16_t v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefU8   src;      // Q8_0 blocks (34 B cada)
+    RefF16W dst;      // f16 [n_blocks * 32]
+    uint    n_blocks;
+    uint    pad;
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint b = gl_GlobalInvocationID.x;
+    if (b >= pc.n_blocks) return;
+    const uint off = b * 34u;
+    const uint dblk = uint(pc.src.v[off]) |
+                      (uint(pc.src.v[off + 1u]) << 8u);
+    const float d = unpackFloat2x16(dblk).x;
+    for (uint i = 0u; i < 32u; i++) {
+        const int q = int(int8_t(pc.src.v[off + 2u + i]));
+        pc.dst.v[b * 32u + i] = float16_t(float(q) * d);
+    }
+}

@@ -1,0 +1,157 @@
+// vk_qwen_int8_wmma_fused_q5_k_q8_k_v2.comp — Qwen prefill Q5_K x Q8_K
+// cooperative-matrix path, barrier-reduced variant.
+//
+// Same exact arithmetic as vk_qwen_int8_wmma_fused_q5_k_q8_k.comp:
+//   - two exact K=16 int8 WMMA partials per 32-value Q5 group, summed in the
+//     int32 accumulator (integer, order-independent);
+//   - the affine correction at the same semantic point
+//     (dw*scale*dot - dmin*min*xsum) * x_d;
+//   - the exact production subgroupClusteredAdd(local, 8) tree
+//     ((l0+l1)+(l2+l3))+((l4+l5)+(l6+l7)) applied in registers;
+//   - increasing-block FP32 accumulation.
+//
+// The difference is scheduling: v1 stored every K=16 partial to shared memory
+// and round-tripped it through group_dot with two barriers per partial
+// (~32 barriers per 256-value block).  v2 accumulates both partials in the
+// coopmat register accumulator and stores one int32 tile per group, so the
+// whole block costs three barriers (activation staging, group results,
+// epilogue) instead of ~32.
+
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_NV_explicit_typecast : require
+
+struct block_q8_k_packed {
+    float d;
+    uint qs[64];
+    int16_t bsums[16];
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ8KPacked {
+    block_q8_k_packed blocks[];
+};
+layout(buffer_reference, std430) readonly buffer RefU8 { uint8_t data[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t data[]; };
+layout(buffer_reference, std430) writeonly buffer RefF32 { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefQ8KPacked x;
+    RefU8 b;       // decoded unsigned Q5 [K x Np], transposed
+    RefU8 scale;   // uint8 [N x blocks x 8]
+    RefU8 minv;    // uint8 [N x blocks x 8]
+    RefU16 d;      // fp16 [N x blocks]
+    RefU16 dmin;   // fp16 [N x blocks]
+    RefF32 dst;
+    uint m;
+    uint n;
+    uint k;
+    uint np;
+    uint blocks;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> cm_a;
+coopmat<uint8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> cm_b;
+coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cm_c;
+
+shared int8_t a_tile[4096];
+shared int gpart[8 * 256];
+
+float f16_bits(uint16_t bits) {
+    return unpackFloat2x16(uint(bits)).x;
+}
+
+int8_t q8_byte(const block_q8_k_packed b, uint index) {
+    const uint word = b.qs[index >> 2u];
+    return int8_t((word >> ((index & 3u) * 8u)) & 0xffu);
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row0 = gl_WorkGroupID.y * 16u;
+    const uint col0 = gl_WorkGroupID.x * 16u;
+    if (row0 >= pc.m || col0 >= pc.n) return;
+
+    float acc[8];
+    [[unroll]] for (uint j = 0u; j < 8u; j++) acc[j] = 0.0f;
+
+    for (uint block = 0u; block < pc.blocks; block++) {
+        for (uint e = lane; e < 4096u; e += 32u) {
+            const uint r = e >> 8u;
+            const uint c = e & 255u;
+            const block_q8_k_packed xb =
+                pc.x.blocks[(row0 + r) * pc.blocks + block];
+            a_tile[e] = q8_byte(xb, c);
+        }
+        memoryBarrierShared();
+        barrier();
+
+        [[unroll]] for (uint group = 0u; group < 8u; group++) {
+            cm_c = coopmat<int, gl_ScopeSubgroup, 16, 16,
+                           gl_MatrixUseAccumulator>(0);
+            const uint k0 = group * 32u;
+            coopMatLoad(cm_a, a_tile, k0, 256u,
+                        gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(cm_b, pc.b.data,
+                        (block * 256u + k0) * pc.np + col0,
+                        pc.np, gl_CooperativeMatrixLayoutRowMajor);
+            cm_c = coopMatMulAdd(cm_a, cm_b, cm_c);
+            coopMatLoad(cm_a, a_tile, k0 + 16u, 256u,
+                        gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(cm_b, pc.b.data,
+                        (block * 256u + k0 + 16u) * pc.np + col0,
+                        pc.np, gl_CooperativeMatrixLayoutRowMajor);
+            cm_c = coopMatMulAdd(cm_a, cm_b, cm_c);
+            coopMatStore(cm_c, gpart, group * 256u, 16u,
+                         gl_CooperativeMatrixLayoutRowMajor);
+        }
+        memoryBarrierShared();
+        barrier();
+
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            const uint e = lane * 8u + j;
+            const uint r = e >> 4u;
+            const uint c = e & 15u;
+            const uint row = col0 + c;
+            const block_q8_k_packed xb =
+                pc.x.blocks[(row0 + r) * pc.blocks + block];
+            const float xd = xb.d;
+            const float dw = f16_bits(pc.d.data[row * pc.blocks + block]);
+            const float dm = f16_bits(pc.dmin.data[row * pc.blocks + block]);
+            float l[8];
+            [[unroll]] for (uint g = 0u; g < 8u; g++) {
+                const uint meta = (row * pc.blocks + block) * 8u + g;
+                const int xsum = int(xb.bsums[g * 2u]) +
+                                 int(xb.bsums[g * 2u + 1u]);
+                l[g] = (dw * float(pc.scale.data[meta]) *
+                            float(gpart[g * 256u + e]) -
+                        dm * float(pc.minv.data[meta]) * float(xsum)) * xd;
+            }
+            // Exact Wave32 subgroupClusteredAdd(local, 8) tree:
+            // xor-1 pairs, xor-2 quads, then xor-4 octet.
+            const float p01 = l[0] + l[1];
+            const float p23 = l[2] + l[3];
+            const float p45 = l[4] + l[5];
+            const float p67 = l[6] + l[7];
+            acc[j] += (p01 + p23) + (p45 + p67);
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        const uint e = lane * 8u + j;
+        const uint r = e >> 4u;
+        const uint c = e & 15u;
+        pc.dst.data[(row0 + r) * pc.n + col0 + c] = acc[j];
+    }
+}

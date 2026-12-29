@@ -1,0 +1,139 @@
+// vk_matvec_q8_0_q8a.comp — Q8_0 weights × compact Q8_0 activations.
+//
+// The production HC matmul consumes F32 activations that are the
+// reconstruction of a Q8_0 quantization (`vk_qwen_q8_reconstruct.comp`
+// writes q * d16).  That F32 stream is 4 bytes/value and dominates the HC
+// prefill L2 traffic ([128 x 10240] activations re-read once per row pair).
+//
+// This kernel consumes the canonical 34-byte Q8_0 activation blocks produced
+// by vk_qwen_q8_0_quantize.comp and performs the same reconstruction in
+// registers (y_j = float(q_j) * d16, exactly the expression the reconstruct
+// kernel stores), followed by the exact production arithmetic:
+//
+//   * same lane -> Q8_0 block/value mapping (ix = lane/4 owns blocks
+//     ix, ix+8, ...; il = lane%4 owns values [8*il, 8*il+8));
+//   * same left-to-right 8-term sumq and `acc += d * sumq` per block;
+//   * same increasing-block order and subgroupAdd(32) reduction tree.
+//
+// It is bit-exact against the reconstruct + F32 matmul pair by construction
+// (same q, same d16, same product order).  Activation traffic drops 4x.
+//
+// Grid: (ceil(ne01/RR), ceil(n_tok/TR)); RR rows and TR tokens are
+// specialization constants.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+struct block_q8_0 {
+    uint16_t d;      // f16 scale bits (2 bytes)
+    int8_t   qs[32]; // 32 int8 values
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ8Blocks {
+    block_q8_0 blocks[];
+};
+
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefQ8Blocks w;    // Q8_0 weights (ne01 x ne00)
+    RefQ8Blocks xq;   // compact Q8_0 activations (n_tok x ne00)
+    RefF32Out   dst;  // f32 output
+    uint ne00;        // in_dim (multiple of 32)
+    uint ne01;        // out_dim
+    uint n_tok;       // batch
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint TR = 32u; // tokens per wave
+layout(constant_id = 1) const uint RR = 2u;  // output rows per wave
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint ix = lane / 4u;   // 0..7 block groups
+    const uint il = lane % 4u;   // 0..3 lanes within a group
+    const uint row_base = gl_WorkGroupID.x * RR;
+    const uint tile = gl_WorkGroupID.y;
+    const uint t0 = tile * TR;
+
+    if (row_base >= pc.ne01) return;
+    const uint nb = pc.ne00 / 32u;
+    const uint n_tok = min(pc.n_tok - t0, TR);
+
+    float acc[RR][TR];
+    [[unroll]] for (uint r = 0u; r < RR; r++)
+        [[unroll]] for (uint t = 0u; t < TR; t++)
+            acc[r][t] = 0.0f;
+
+    for (uint ib = ix; ib < nb; ib += 8u) {
+        /* Weight values for the row tile: decoded once per block. */
+        float q[RR][8];
+        float dscale[RR];
+        [[unroll]] for (uint r = 0u; r < RR; r++) {
+            const uint row = row_base + r;
+            float q0 = 0.0, q1 = 0.0, q2 = 0.0, q3 = 0.0;
+            float q4 = 0.0, q5 = 0.0, q6 = 0.0, q7 = 0.0;
+            float d = 0.0f;
+            if (row < pc.ne01) {
+                const uint b0 = row * nb + ib;
+                q0 = float(pc.w.blocks[b0].qs[il * 8u + 0u]);
+                q1 = float(pc.w.blocks[b0].qs[il * 8u + 1u]);
+                q2 = float(pc.w.blocks[b0].qs[il * 8u + 2u]);
+                q3 = float(pc.w.blocks[b0].qs[il * 8u + 3u]);
+                q4 = float(pc.w.blocks[b0].qs[il * 8u + 4u]);
+                q5 = float(pc.w.blocks[b0].qs[il * 8u + 5u]);
+                q6 = float(pc.w.blocks[b0].qs[il * 8u + 6u]);
+                q7 = float(pc.w.blocks[b0].qs[il * 8u + 7u]);
+                d = float(unpackFloat2x16(uint(pc.w.blocks[b0].d)).x);
+            }
+            q[r][0] = q0; q[r][1] = q1; q[r][2] = q2; q[r][3] = q3;
+            q[r][4] = q4; q[r][5] = q5; q[r][6] = q6; q[r][7] = q7;
+            dscale[r] = d;
+        }
+        [[unroll]] for (uint t = 0u; t < TR; t++) {
+            if (t >= n_tok) continue;
+            const uint xb = (t0 + t) * nb + ib;
+            const float d16 =
+                float(unpackFloat2x16(uint(pc.xq.blocks[xb].d)).x);
+            /* Same reconstruction the F32 producer materializes. */
+            const float y0 = float(int(pc.xq.blocks[xb].qs[il * 8u + 0u])) * d16;
+            const float y1 = float(int(pc.xq.blocks[xb].qs[il * 8u + 1u])) * d16;
+            const float y2 = float(int(pc.xq.blocks[xb].qs[il * 8u + 2u])) * d16;
+            const float y3 = float(int(pc.xq.blocks[xb].qs[il * 8u + 3u])) * d16;
+            const float y4 = float(int(pc.xq.blocks[xb].qs[il * 8u + 4u])) * d16;
+            const float y5 = float(int(pc.xq.blocks[xb].qs[il * 8u + 5u])) * d16;
+            const float y6 = float(int(pc.xq.blocks[xb].qs[il * 8u + 6u])) * d16;
+            const float y7 = float(int(pc.xq.blocks[xb].qs[il * 8u + 7u])) * d16;
+            [[unroll]] for (uint r = 0u; r < RR; r++) {
+                const float sumq = float(q[r][0]) * y0 +
+                                   float(q[r][1]) * y1 +
+                                   float(q[r][2]) * y2 +
+                                   float(q[r][3]) * y3 +
+                                   float(q[r][4]) * y4 +
+                                   float(q[r][5]) * y5 +
+                                   float(q[r][6]) * y6 +
+                                   float(q[r][7]) * y7;
+                acc[r][t] += dscale[r] * sumq;
+            }
+        }
+    }
+
+    /* Per-token subgroupAdd (same tree as the production kernel). */
+    [[unroll]] for (uint r = 0u; r < RR; r++) {
+        const uint row = row_base + r;
+        if (row >= pc.ne01) continue;
+        [[unroll]] for (uint t = 0u; t < TR; t++) {
+            if (t >= n_tok) continue;
+            const float s = subgroupAdd(acc[r][t]);
+            if (lane == 0u) pc.dst.data[(t0 + t) * pc.ne01 + row] = s;
+        }
+    }
+}

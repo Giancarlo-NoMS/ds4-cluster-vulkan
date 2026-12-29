@@ -1,0 +1,103 @@
+// Four-row Q6_K x Q8_K kernel for Wave32/GFX11.  One 8-lane cluster owns a
+// row, with each lane covering one 32-value Q6 group.  Q8_K is staged once in
+// LDS; four signed 4x8-bit dots replace the inner scalar VALU loop per lane.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+struct block_q6_k {
+    uint8_t ql[128];
+    uint8_t qh[64];
+    int8_t scales[16];
+    uint16_t d;
+};
+struct block_q8_k {
+    float d;
+    int8_t qs[256];
+    int16_t bsums[16];
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ6K { block_q6_k blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefQ8K { block_q8_k blocks[]; };
+layout(buffer_reference, std430) buffer RefF32Out { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefQ6K w;
+    RefQ8K x;
+    RefF32Out dst;
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+shared int sx_q[256];
+shared uint sx_d_bits;
+
+float f16_bits(uint16_t bits) { return unpackFloat2x16(uint(bits)).x; }
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint cluster = lane >> 3u;
+    const uint group = lane & 7u;
+    const uint row = gl_WorkGroupID.x * 4u + cluster;
+    const uint tok = gl_WorkGroupID.y;
+    const bool row_valid = row < pc.out_dim && tok < pc.n_tok;
+    const uint blocks_per_row = pc.in_dim / 256u;
+    const uint row_base = row * blocks_per_row;
+    const uint x_base = tok * blocks_per_row;
+    float sumf = 0.0f;
+
+    for (uint block = 0u; block < blocks_per_row; block++) {
+        const uint xb = x_base + block;
+        if (lane == 0u) sx_d_bits = floatBitsToUint(pc.x.blocks[xb].d);
+        for (uint i = lane; i < 256u; i += 32u)
+            sx_q[i] = int(pc.x.blocks[xb].qs[i]);
+        barrier();
+
+        if (row_valid) {
+            const uint wb = row_base + block;
+            const float d = f16_bits(pc.w.blocks[wb].d) *
+                            uintBitsToFloat(sx_d_bits);
+            int total = 0;
+            for (uint j = 0u; j < 32u; j += 4u) {
+                const uint index = group * 32u + j;
+                const uint xbase = group * 32u + j;
+                uint qpack = 0u;
+                uint xbits = 0u;
+                for (uint k = 0u; k < 4u; k++) {
+                    const uint idx = index + k;
+                    const uint h = idx / 128u;
+                    const uint wi = idx & 127u;
+                    const uint qtr = wi / 32u;
+                    const uint p = wi & 31u;
+                    const uint ql = h * 64u + (qtr & 1u) * 32u;
+                    const uint qbyte = uint(pc.w.blocks[wb].ql[ql + p]);
+                    const uint low = qtr < 2u ? qbyte & 15u : qbyte >> 4u;
+                    const uint high = (uint(pc.w.blocks[wb].qh[h * 32u + p]) >> (qtr * 2u)) & 3u;
+                    const int q = int(low | (high << 4u)) - 32;
+                    qpack |= (uint(q) & 255u) << (8u * k);
+                    const int xi = sx_q[xbase + k];
+                    xbits |= (uint(xi) & 255u) << (8u * k);
+                }
+                total += int(pc.w.blocks[wb].scales[index / 16u]) *
+                         dotPacked4x8EXT(int(qpack), int(xbits));
+            }
+            const int cluster_total = subgroupClusteredAdd(total, 8u);
+            if (group == 0u) sumf += d * float(cluster_total);
+        }
+        barrier();
+    }
+    if (row_valid && group == 0u)
+        pc.dst.data[tok * pc.out_dim + row] = sumf;
+}

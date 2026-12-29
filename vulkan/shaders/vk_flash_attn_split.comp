@@ -1,0 +1,238 @@
+// vk_flash_attn_split.comp — decode FlashAttention, split-K stage.
+//
+// Mirrors Metal kernel_flash_attn_ext_vec_f16_dk512_dv512 (NE=1, C=32,
+// NSG=1, NWG=32) exactly: one wave per (head, split), blocks of 32 key
+// rows striped across splits (wave iwg handles rows {iwg*32 + r} +
+// {1024k}), lane l owns the 4-element windows {128*ii + 4*l} of every
+// row; per-row partials are reduced with subgroupAdd -> the full 512-elem
+// dot on all lanes, fma with the f16-rounded mask, block-level online
+// softmax, then V accumulation with the row's own weight (uniform across
+// lanes, no shuffle needed). The sink is a virtual score with zero V
+// contribution, applied in split 0 after its loop. Each wave writes its
+// partial (out, S, M) for the reduce stage.
+//
+// K/V sources: raw ring (f32, slot (raw_start+r)%raw_cap) and comp rows
+// (f16 or f32), both consumed as f16-rounded values exactly like Metal's
+// staging kernels. Mask: raw rows 0.0, comp rows f16(comp_mask) when
+// use_mask, else 0.0. Blocks whose max mask <= -MAXHALF are skipped
+// (Metal semantics: fully-padded blocks never touch M/S/out).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(buffer_reference, std430) readonly buffer Bf32 { float v[]; };
+layout(buffer_reference, std430) readonly buffer Bf16 { float16_t v[]; };
+layout(buffer_reference, std430) readonly buffer Bf16v4 { f16vec4 v[]; };
+layout(buffer_reference, std430) buffer Bf32w { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    Bf32w q;        // f32 [n_head][512]
+    Bf16v4 raw16;   // staged f16 [n_raw][512] (host stages the ring
+                    // f32->f16 before the dispatch -- Metal parity)
+    Bf32  comp;     // f32 view of the comp tensor (f16 rows are read via comp16)
+    Bf16v4 comp16;  // f16 [n_comp][512] (only when flags bit0 set)
+    Bf32  cmask;    // f32 [n_comp] (only if use_mask)
+    Bf32  sinks;    // f32 [n_head]
+    Bf32w scratch;  // partials: [n_head][512*32 floats + 2*32 (S,M)]
+    Bf32w dst;      // f32 [n_head][512]
+    uint n_raw;
+    uint raw_cap;
+    uint raw_start;
+    uint n_comp;
+    uint flags;     // bit0: comp_kv_f16, bit1: use_mask
+    uint n_head;
+    uint head_dim;  // must be 512
+    float scale;
+    uint n_keys;    // n_raw + n_comp
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+/* f32 -> f16 rounding -> f32, matching Metal's half casts exactly (RNE).
+ * NOTE: packHalf2x16 on RADV lowers to v_cvt_pkrtz_f16_f32 (RTZ), so the
+ * rounding is done manually: same bit algorithm as the CPU oracle. */
+float f16r(float x) {
+    uint bits = floatBitsToUint(x);
+    const uint sign = (bits >> 16) & 0x8000u;
+    const int e = int((bits >> 23) & 0xffu) - 127 + 15;
+    const uint m = bits & 0x7fffffu;
+    uint h;
+    if (((bits >> 23) & 0xffu) == 0xffu) {
+        h = sign | 0x7c00u | (m != 0u ? 0x200u : 0u); /* inf/nan */
+    } else if (e >= 0x1f) {
+        h = sign | 0x7c00u;                           /* overflow -> inf */
+    } else if (e <= 0) {
+        const uint sm = m | 0x800000u;
+        const int shift = 14 - e;
+        if (shift >= 25) {
+            h = sign;
+        } else {
+            uint r = sm >> shift;
+            const uint rem = sm & ((1u << shift) - 1u);
+            const uint hbit = 1u << (shift - 1);
+            if (rem > hbit || (rem == hbit && (r & 1u) != 0u)) r++;
+            h = sign | r;
+        }
+    } else {
+        h = (uint(e) << 10) | (m >> 13);
+        const uint rem = m & 0x1fffu;
+        if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) h++;
+        h = sign | h;
+    }
+    return unpackHalf2x16(h).x;
+}
+vec4 f16r4(vec4 x) {
+    return vec4(f16r(x.x), f16r(x.y), f16r(x.z), f16r(x.w));
+}
+
+const float NEG_HALF_MAX = -65504.0;       /* -MAXHALF, Metal skip threshold */
+const float NEG_INF_ROW  = -1.0e30;        /* padded-row mask/score */
+const float NEG_FLT_HALF = -1.7014118e+38; /* -FLT_MAX/2 (sink lanes, M init) */
+const uint  HD = 512u;
+
+/* One 4-element chunk of a K or V row as f16-rounded floats:
+ * chunk ii covers elements [128*ii + 4*lane, +4) of the row. The raw
+ * rows come from the host-staged f16 buffer (the ring is copied
+ * f32->f16 with the same RNE by vk_kv_stage_f16 before this dispatch),
+ * so no in-kernel conversion is needed for them. */
+vec4 load_kv_chunk(uint row, uint ii, uint lane) {
+    if (row < pc.n_raw) {
+        /* staged f16 rows: 4 consecutive halfs; f16vec4 index =
+         * (row*512 + c)/4 = row*128 + 32*ii + lane */
+        return vec4(pc.raw16.v[row * 128u + 32u * ii + lane]);
+    }
+    const uint r = row - pc.n_raw;   /* comp row index */
+    if ((pc.flags & 1u) != 0u) {
+        /* f16 rows: 4 consecutive halfs; f16vec4 index = (r*512 + c)/4 */
+        return vec4(pc.comp16.v[r * 128u + 32u * ii + lane]);
+    }
+    const uint b = r * HD + 128u * ii + 4u * lane;
+    return f16r4(vec4(pc.comp.v[b + 0u], pc.comp.v[b + 1u],
+                      pc.comp.v[b + 2u], pc.comp.v[b + 3u]));
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint head = gl_WorkGroupID.x;
+    const uint iwg  = gl_WorkGroupID.y;
+    if (head >= pc.n_head || iwg >= 32u) return;
+
+    /* q row -> 4 f16-rounded float4 chunks: qchunk[ii] = q[128*ii + 4*lane + j] */
+    vec4 qchunk[4];
+    {
+        const uint qr = head * HD;
+        for (uint ii = 0u; ii < 4u; ++ii) {
+            const uint b = qr + 128u * ii + 4u * lane;
+            qchunk[ii] = f16r4(vec4(pc.q.v[b + 0u], pc.q.v[b + 1u],
+                                    pc.q.v[b + 2u], pc.q.v[b + 3u]));
+        }
+    }
+
+    const uint n_keys = pc.n_keys;
+    float M = NEG_FLT_HALF;
+    float S = 0.0f;
+    vec4 outv[4] = { vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0) };
+
+    /* O passo do stripe é o número REAL de splits (grid_y), não 32 fixo:
+     * com grid_y < 32 o passo fixo deixava blocos sem dono (campanha 4,
+     * 2026-09-28: grid_y=1 processava só o bloco 0 e media 90 us — rápido e
+     * errado).  Com grid_y=32 o comportamento é idêntico ao histórico. */
+    const uint nsplit = gl_NumWorkGroups.y;
+    for (uint ic0 = iwg; ic0 * 32u < n_keys; ic0 += nsplit) {
+        const uint block_start = ic0 * 32u;
+
+        /* block-skip check: Metal skips the block when every mask value
+         * is <= -MAXHALF (fully-masked/padded blocks never touch M/S/out). */
+        {
+            float mmax = NEG_INF_ROW;
+            for (uint cc = 0u; cc < 32u; ++cc) {
+                const uint r = block_start + cc;
+                if (r < n_keys) {
+                    if (r < pc.n_raw) mmax = max(mmax, 0.0f);
+                    else if ((pc.flags & 2u) != 0u)
+                        mmax = max(mmax, f16r(pc.cmask.v[r - pc.n_raw]));
+                    else mmax = max(mmax, 0.0f);
+                }
+            }
+            if (subgroupMax(mmax) <= NEG_HALF_MAX) continue;
+        }
+
+        /* per-row score: each lane owns the 4-element windows
+         * {128*ii + 4*lane} of every row; subgroupAdd reduces the partials
+         * across lanes -> the full 512-elem dot of row r on all lanes
+         * (Metal: mqk[cc] = simd_sum(mqk[cc])). */
+        for (uint cc = 0u; cc < 32u; ++cc) {
+            const uint r = block_start + cc;
+            float maskv;
+            if (r < n_keys) {
+                if (r < pc.n_raw) {
+                    maskv = 0.0f;
+                } else if ((pc.flags & 2u) != 0u) {
+                    maskv = f16r(pc.cmask.v[r - pc.n_raw]);
+                } else {
+                    maskv = 0.0f;
+                }
+            } else {
+                maskv = NEG_INF_ROW;
+            }
+
+            float p = 0.0f;
+            if (r < n_keys) {
+                for (uint ii = 0u; ii < 4u; ++ii) {
+                    p += dot(load_kv_chunk(r, ii, lane), qchunk[ii]);
+                }
+            }
+            const float full = subgroupAdd(p);
+            const float score = fma(full, pc.scale, maskv);
+            const float m_old = M;
+            M = max(M, score);
+            const float ms = exp(m_old - M);
+            const float vs = exp(score - M);
+            /* vs is uniform across lanes (the row's own weight): S accumulates
+             * one term per row, matching Metal's simd_sum over the lanes' own
+             * per-row scores. */
+            S = S * ms + vs;
+            for (uint ii = 0u; ii < 4u; ++ii) outv[ii] *= ms;
+
+            /* V accumulation: out[ii] += V[r][128*ii + 4*lane] * w_r */
+            if (r < n_keys) {
+                for (uint ii = 0u; ii < 4u; ++ii) {
+                    outv[ii] += load_kv_chunk(r, ii, lane) * vs;
+                }
+            }
+        }
+    }
+
+    /* sink: virtual score in split 0, zero V contribution (Metal: iwg==0) */
+    if (iwg == 0u) {
+        const float sink = lane == 0u ? pc.sinks.v[head] : NEG_FLT_HALF;
+        const float m_old = M;
+        M = subgroupMax(max(M, sink));
+        const float ms = exp(m_old - M);
+        const float vs = exp(sink - M);
+        S = S * ms + subgroupAdd(vs);
+        for (uint ii = 0u; ii < 4u; ++ii) outv[ii] *= ms;
+    }
+
+    /* partials: out float4 slot i = ii*32 + lane -> scratch[head][4*(i*32+iwg)]
+     * (Metal: htmp4[rid*DV4*NWG + NWG*i + iwg]); S,M at scratch[head][512*32 + 2*iwg + {0,1}] */
+    const uint hbase = head * (512u * 32u + 64u);
+    if (lane == 0u) {
+        pc.scratch.v[hbase + 512u * 32u + 2u * iwg + 0u] = S;
+        pc.scratch.v[hbase + 512u * 32u + 2u * iwg + 1u] = M;
+    }
+    for (uint ii = 0u; ii < 4u; ++ii) {
+        const uint i = 32u * ii + lane;
+        const uint b = hbase + 4u * (i * 32u + iwg);
+        pc.scratch.v[b + 0u] = outv[ii].x;
+        pc.scratch.v[b + 1u] = outv[ii].y;
+        pc.scratch.v[b + 2u] = outv[ii].z;
+        pc.scratch.v[b + 3u] = outv[ii].w;
+    }
+}

@@ -1,0 +1,180 @@
+// Qwen4Exp IQ3_XXS gate+up+SwiGLU tile for Wave32.
+// The activation and both expert rows are staged once per four-row tile.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_GOOGLE_include_directive : require
+
+struct block_iq3_xxs { uint16_t d; uint8_t qs[96]; };
+struct block_q8_k {
+    float d;
+    int8_t qs[256];
+    int16_t bsums[16];
+};
+
+layout(buffer_reference, std430) readonly buffer RefIQ3XXS { block_iq3_xxs blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefQ8K { block_q8_k blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) buffer RefF32Out { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefIQ3XXS gate;
+    RefIQ3XXS up;
+    RefQ8K x;
+    RefU32 selected;
+    RefF32Out dst;
+    uint64_t gate_stride_blocks;
+    uint64_t up_stride_blocks;
+    uint in_dim;
+    uint out_dim;
+    uint n_slots;
+    uint n_tokens;
+    uint n_total_experts;
+    RefU64 gate_bases;
+    RefU64 up_bases;
+    uint use_expert_bases;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+#include "iq3xxs_tables.inc"
+
+shared int sx_q[256];
+shared float sx_d;
+shared uint s_expert;
+shared uint sg_qs[4][96];
+shared uint su_qs[4][96];
+shared uint sg_d[4];
+shared uint su_d[4];
+
+float f16_bits(uint16_t bits) { return unpackFloat2x16(uint(bits)).x; }
+
+uint iq3xxs_signs(uint sign_code) {
+    return sign_code ^ ((bitCount(sign_code) & 1u) << 7u);
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint cluster = lane >> 3u;
+    const uint pack = lane & 7u;
+    const uint row = gl_WorkGroupID.x * 4u + cluster;
+    const uint flat_id = gl_WorkGroupID.y;
+    const bool row_valid = row < pc.out_dim &&
+                           flat_id < pc.n_tokens * pc.n_slots;
+    const uint token = flat_id / pc.n_slots;
+    const uint blocks_per_row = pc.in_dim / 256u;
+    const uint x_block = token * blocks_per_row;
+
+    if (lane == 0u)
+        s_expert = pc.selected.v[flat_id];
+    barrier();
+    const uint expert = s_expert;
+    const bool expert_valid = expert < pc.n_total_experts;
+    float sumg = 0.0f;
+    float sumu = 0.0f;
+
+    for (uint block = 0u; block < blocks_per_row; block++) {
+        const uint xb = x_block + block;
+        if (lane == 0u)
+            sx_d = pc.x.blocks[xb].d;
+        for (uint i = lane; i < 256u; i += 32u)
+            sx_q[i] = int(pc.x.blocks[xb].qs[i]);
+
+        if (row_valid && expert_valid) {
+            const uint row_block = row * blocks_per_row + block;
+            block_iq3_xxs gb;
+            block_iq3_xxs ub;
+            if (pc.use_expert_bases != 0u) {
+                gb = RefIQ3XXS(pc.gate_bases.v[expert] +
+                    uint64_t(row_block) * 98u).blocks[0];
+                ub = RefIQ3XXS(pc.up_bases.v[expert] +
+                    uint64_t(row_block) * 98u).blocks[0];
+            } else {
+                gb = pc.gate.blocks[expert * uint(pc.gate_stride_blocks) +
+                                     row_block];
+                ub = pc.up.blocks[expert * uint(pc.up_stride_blocks) +
+                                   row_block];
+            }
+            if (pack == 0u) {
+                sg_d[cluster] = uint(gb.d);
+                su_d[cluster] = uint(ub.d);
+            }
+            for (uint i = pack; i < 96u; i += 8u) {
+                sg_qs[cluster][i] = uint(gb.qs[i]);
+                su_qs[cluster][i] = uint(ub.qs[i]);
+            }
+        }
+        barrier();
+
+        if (row_valid && expert_valid) {
+            const float dg = f16_bits(uint16_t(sg_d[cluster])) * sx_d;
+            const float du = f16_bits(uint16_t(su_d[cluster])) * sx_d;
+            int block_g = 0;
+            int block_u = 0;
+            for (uint ib32 = 0u; ib32 < 8u; ib32++) {
+                const uint aux_offset = 64u + ib32 * 4u;
+                const uint aux_g = sg_qs[cluster][aux_offset + 0u] |
+                                   (sg_qs[cluster][aux_offset + 1u] << 8u) |
+                                   (sg_qs[cluster][aux_offset + 2u] << 16u) |
+                                   (sg_qs[cluster][aux_offset + 3u] << 24u);
+                const uint aux_u = su_qs[cluster][aux_offset + 0u] |
+                                   (su_qs[cluster][aux_offset + 1u] << 8u) |
+                                   (su_qs[cluster][aux_offset + 2u] << 16u) |
+                                   (su_qs[cluster][aux_offset + 3u] << 24u);
+                const int scale_g = int(2u * (aux_g >> 28u) + 1u);
+                const int scale_u = int(2u * (aux_u >> 28u) + 1u);
+                const uint group = pack >> 1u;
+                const uint half_id = pack & 1u;
+                const uint grid_index = ib32 * 8u + group * 2u + half_id;
+                const uint grid_g = IQ3XXS_GRID[sg_qs[cluster][grid_index]];
+                const uint grid_u = IQ3XXS_GRID[su_qs[cluster][grid_index]];
+                const uint signs_g = iq3xxs_signs((aux_g >> (7u * group)) & 127u);
+                const uint signs_u = iq3xxs_signs((aux_u >> (7u * group)) & 127u);
+                uint qpack_g = 0u;
+                uint qpack_u = 0u;
+                uint xbits = 0u;
+                for (uint k = 0u; k < 4u; k++) {
+                    const uint qg = (grid_g >> (8u * k)) & 255u;
+                    const uint qu = (grid_u >> (8u * k)) & 255u;
+                    const uint sign_bit = half_id * 4u + k;
+                    const int signed_g = (signs_g & (1u << sign_bit)) != 0u
+                        ? -int(qg) : int(qg);
+                    const int signed_u = (signs_u & (1u << sign_bit)) != 0u
+                        ? -int(qu) : int(qu);
+                    const uint value = ib32 * 32u + group * 8u +
+                                       half_id * 4u + k;
+                    qpack_g |= (uint(signed_g) & 255u) << (8u * k);
+                    qpack_u |= (uint(signed_u) & 255u) << (8u * k);
+                    xbits |= (uint(sx_q[value]) & 255u) << (8u * k);
+                }
+                const int dot_g = dotPacked4x8EXT(int(qpack_g), int(xbits));
+                const int dot_u = dotPacked4x8EXT(int(qpack_u), int(xbits));
+                const int segment_g = subgroupClusteredAdd(dot_g, 8u);
+                const int segment_u = subgroupClusteredAdd(dot_u, 8u);
+                if (pack == 0u) {
+                    block_g += segment_g * scale_g;
+                    block_u += segment_u * scale_u;
+                }
+            }
+            if (pack == 0u) {
+                sumg += dg * float(block_g) * 0.25f;
+                sumu += du * float(block_u) * 0.25f;
+            }
+        }
+        barrier();
+    }
+
+    if (row_valid && expert_valid && pack == 0u) {
+        pc.dst.data[flat_id * pc.out_dim + row] =
+            (sumg / (1.0f + exp(-sumg))) * sumu;
+    }
+}

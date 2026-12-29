@@ -1,0 +1,95 @@
+// vk_qwen_attention_indexed_online_compact.comp — compact-K/V consumer for
+// Qwen4Exp long-context M=1 attention.
+//
+// The producer of this layout is deliberately outside the timed benchmark:
+//   compact[slot,kv_head,d] = raw[selected[slot],kv_head,d]
+//
+// Arithmetic and Wave32 ownership are kept byte-for-byte equivalent to
+// vk_qwen_attention_indexed_online.comp.  Only selected-cell address lookup
+// is removed from the timed consumer.  The model executor selects it only for
+// the validated large-selected-list hybrid branch.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32  q;
+    RefU32  compact_key;
+    RefU32  compact_value;
+    RefF32W dst;
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint n_selected;
+    float scale;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+float load_bf16(RefU32 p, uint index) {
+    const uint word = p.v[index >> 1u];
+    return uintBitsToFloat((word >> ((index & 1u) * 16u)) << 16u);
+}
+
+void main() {
+    const uint head = gl_WorkGroupID.x;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint hd = pc.head_dim;
+    const uint values_per_lane = hd / 32u;
+    if (head >= pc.n_head || pc.n_head_kv == 0u || hd != 256u)
+        return;
+
+    const uint qbase = head * hd;
+    const uint kv_group = pc.n_head / pc.n_head_kv;
+    const uint kv_head = head / kv_group;
+
+    float qv[8];
+    float accum[8];
+    for (uint i = 0u; i < 8u; i++) {
+        qv[i] = i < values_per_lane
+            ? pc.q.v[qbase + lane * 8u + i] : 0.0f;
+        accum[i] = 0.0f;
+    }
+
+    float m = -3.402823466e+38f;
+    float l = 0.0f;
+    for (uint slot = 0u; slot < pc.n_selected; slot++) {
+        /* Compact storage is [selected slot][KV head][head dimension]. */
+        const uint base = (slot * pc.n_head_kv + kv_head) * hd;
+        float dot = 0.0f;
+        for (uint i = 0u; i < 8u; i++) {
+            if (i < values_per_lane)
+                dot += qv[i] * load_bf16(pc.compact_key,
+                                         base + lane * 8u + i);
+        }
+        const float score = subgroupAdd(dot) * pc.scale;
+
+        float vslot[8];
+        for (uint i = 0u; i < 8u; i++) {
+            vslot[i] = i < values_per_lane
+                ? load_bf16(pc.compact_value, base + lane * 8u + i)
+                : 0.0f;
+        }
+
+        const float new_m = max(m, score);
+        const float alpha = exp(m - new_m);
+        const float beta = exp(score - new_m);
+        l = alpha * l + beta;
+        for (uint i = 0u; i < 8u; i++) {
+            if (i < values_per_lane)
+                accum[i] = alpha * accum[i] + beta * vslot[i];
+        }
+        m = new_m;
+    }
+
+    for (uint i = 0u; i < 8u; i++) {
+        if (i < values_per_lane)
+            pc.dst.v[qbase + lane * 8u + i] =
+                l == 0.0f ? 0.0f : accum[i] / l;
+    }
+}

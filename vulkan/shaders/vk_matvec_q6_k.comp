@@ -1,0 +1,85 @@
+// vk_matvec_q6_k.comp — Q6_K matvec for the Qwen4Exp Vulkan path.
+//
+// One wave32 computes one output row.  Each lane owns the same element index
+// across the four 32-value quarters of a Q6_K super-block.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+struct block_q6_k {
+    uint8_t ql[128];
+    uint8_t qh[64];
+    int8_t scales[16];
+    uint16_t d;
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ6K {
+    block_q6_k blocks[];
+};
+layout(buffer_reference, std430) readonly buffer RefF32 {
+    vec4 data[];
+};
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefQ6K w;
+    RefF32 x;
+    RefF32Out dst;
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+float f16_bits(uint16_t bits) {
+    return unpackFloat2x16(uint(bits)).x;
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row = gl_WorkGroupID.x;
+    const uint tok = gl_WorkGroupID.y;
+    if (row >= pc.out_dim || tok >= pc.n_tok) return;
+
+    const uint blocks_per_row = pc.in_dim / 256u;
+    const uint row_block = row * blocks_per_row;
+    const uint x_row = tok * pc.in_dim;
+    float sumf = 0.0f;
+
+    for (uint block = 0u; block < blocks_per_row; block++) {
+        const block_q6_k b = pc.w.blocks[row_block + block];
+        const float d = f16_bits(b.d);
+        for (uint half_idx = 0u; half_idx < 2u; half_idx++) {
+            for (uint quarter = 0u; quarter < 4u; quarter++) {
+                const uint within = quarter & 1u;
+                const uint ql_base = half_idx * 64u + within * 32u;
+                const uint qh_base = half_idx * 32u;
+            const uint qh_shift = quarter * 2u;
+                const uint scale_base = half_idx * 8u + quarter * 2u;
+                const uint low = quarter < 2u
+                    ? (uint(b.ql[ql_base + lane]) & 15u)
+                    : ((uint(b.ql[ql_base + lane]) >> 4u) & 15u);
+                const uint high =
+                    (uint(b.qh[qh_base + lane]) >> qh_shift) & 3u;
+                const int q = int(low | (high << 4u)) - 32;
+                const int sc = int(b.scales[scale_base + lane / 16u]);
+                const uint e = x_row + block * 256u +
+                               half_idx * 128u + quarter * 32u + lane;
+                const float xv = pc.x.data[e / 4u][e & 3u];
+                sumf += d * float(sc * q) * xv;
+            }
+        }
+    }
+
+    const float total = subgroupAdd(sumf);
+    if (lane == 0u) pc.dst.data[tok * pc.out_dim + row] = total;
+}

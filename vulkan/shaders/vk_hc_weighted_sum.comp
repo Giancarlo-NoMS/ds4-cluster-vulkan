@@ -1,0 +1,39 @@
+// vk_hc_weighted_sum.comp — collapse n_hc residual HC streams into the
+// model row, mirror of Metal kernel_dsv4_hc_weighted_sum:
+//   out[d] = sum_h x[t][h][d] * w[t][h]
+// Grid over (n_embd * n_tokens) with 256 threads.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 x;       // f32 [n_tokens][n_hc][n_embd]
+    RefF32 w;       // f32 [n_tokens][n_hc]
+    RefF32W dst;    // f32 [n_tokens][n_embd]
+    uint n_embd;
+    uint n_hc;
+    uint n_tokens;
+    uint w_token_stride;  // elements (n_hc for plain, mix_hc for split)
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    const uint n_elem = pc.n_embd * pc.n_tokens;
+    if (gid >= n_elem) return;
+
+    const uint d = gid % pc.n_embd;
+    const uint t = gid / pc.n_embd;
+    const uint x_base = t * pc.n_hc * pc.n_embd + d;
+
+    float acc = 0.0f;
+    for (uint h = 0u; h < pc.n_hc; h++) {
+        acc += pc.x.v[x_base + h * pc.n_embd] *
+               pc.w.v[t * pc.w_token_stride + h];
+    }
+    pc.dst.v[t * pc.n_embd + d] = acc;
+}

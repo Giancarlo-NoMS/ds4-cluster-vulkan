@@ -1,0 +1,25 @@
+// Qwen4Exp HC post-activation reduction.
+// mixed[d] = mean_s(norm[s * n_embd + d] * sigmoid(up[s * n_embd + d])).
+#version 460
+#extension GL_EXT_buffer_reference : require
+layout(buffer_reference, std430) readonly buffer RefF32 { float data[]; };
+layout(buffer_reference, std430) buffer RefF32W { float data[]; };
+layout(push_constant, std430) uniform PC {
+    RefF32 norm;
+    RefF32 up;
+    RefF32W dst;
+    uint n_embd;
+    uint n_hc;
+} pc;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint d = gl_GlobalInvocationID.x;
+    if (d >= pc.n_embd) return;
+    float acc = 0.0f;
+    for (uint stream = 0; stream < pc.n_hc; ++stream) {
+        const uint i = stream * pc.n_embd + d;
+        acc += pc.norm.data[i] / (1.0f + exp(-pc.up.data[i]));
+    }
+    pc.dst.data[d] = acc / float(pc.n_hc);
+}

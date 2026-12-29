@@ -1,0 +1,168 @@
+// vk_matvec_iq3_xxs_q8_k_pair_rows4.comp — P4.3b m_e=2 IQ3_XXS gate/up.
+//
+// Verbatim per-row arithmetic of vk_matvec_iq3_xxs_q8_k_selected_rows4.comp
+// (8-lane clusters, staged weight block, dotPacked4x8 + clustered-8 segment
+// reduction, `scale_d * block_sum * 0.25f` epilogue), extended with a second
+// token accumulator so one weight load serves the two rows of an m_e=2 entry.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_GOOGLE_include_directive : require
+
+struct block_iq3_xxs { uint16_t d; uint8_t qs[96]; };
+struct block_q8_k {
+    float d;
+    int8_t qs[256];
+    int16_t bsums[16];
+};
+
+layout(buffer_reference, std430) readonly buffer RefIQ3XXS { block_iq3_xxs blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefQ8K { block_q8_k blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) buffer RefF32Out { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefIQ3XXS w;
+    RefQ8K x;
+    RefU32 pairs;          /* [cap_pairs][5] {expert,row0,slot0,row1,slot1} */
+    RefU32 n_pairs;        /* [1] */
+    RefF32Out dst;         /* [n_rows][n_slots][out_dim] */
+    uint64_t expert_stride_blocks;
+    uint in_dim;
+    uint out_dim;
+    uint n_slots;
+    uint n_total_experts;
+    RefU64 expert_bases;
+    uint use_expert_bases;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+#include "iq3xxs_tables.inc"
+
+shared int sx_q[2][256];
+shared float sx_d[2];
+shared uint sw_qs[4][96];
+shared uint sw_d[4];
+
+float f16_bits(uint16_t bits) { return unpackFloat2x16(uint(bits)).x; }
+
+uint iq3xxs_signs(uint sign_code) {
+    return sign_code ^ ((bitCount(sign_code) & 1u) << 7u);
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint cluster = lane >> 3u;
+    const uint pack = lane & 7u;
+    const uint row = gl_WorkGroupID.x * 4u + cluster;
+    const uint pair_i = gl_WorkGroupID.y;
+    if (pair_i >= pc.n_pairs.v[0]) return;
+
+    const uint expert = pc.pairs.v[pair_i * 5u + 0u];
+    const uint row0 = pc.pairs.v[pair_i * 5u + 1u];
+    const uint slot0 = pc.pairs.v[pair_i * 5u + 2u];
+    const uint row1 = pc.pairs.v[pair_i * 5u + 3u];
+    const uint slot1 = pc.pairs.v[pair_i * 5u + 4u];
+    const uint blocks_per_row = pc.in_dim / 256u;
+    const uint x_block0 = row0 * blocks_per_row;
+    const uint x_block1 = row1 * blocks_per_row;
+    const bool row_valid = row < pc.out_dim;
+    const bool expert_valid = expert < pc.n_total_experts;
+    float sumf0 = 0.0f;
+    float sumf1 = 0.0f;
+
+    for (uint block = 0u; block < blocks_per_row; block++) {
+        const uint xb0 = x_block0 + block;
+        const uint xb1 = x_block1 + block;
+        if (lane == 0u) {
+            sx_d[0] = pc.x.blocks[xb0].d;
+            sx_d[1] = pc.x.blocks[xb1].d;
+        }
+        for (uint i = lane; i < 256u; i += 32u) {
+            sx_q[0][i] = int(pc.x.blocks[xb0].qs[i]);
+            sx_q[1][i] = int(pc.x.blocks[xb1].qs[i]);
+        }
+
+        if (row_valid && expert_valid) {
+            const uint row_block = row * blocks_per_row + block;
+            if (pc.use_expert_bases != 0u) {
+                const uint64_t addr = pc.expert_bases.v[expert] +
+                    uint64_t(row_block) * 98u;
+                RefIQ3XXS rb = RefIQ3XXS(addr);
+                if ((lane & 7u) == 0u) sw_d[cluster] = uint(rb.blocks[0].d);
+                for (uint i = pack; i < 96u; i += 8u)
+                    sw_qs[cluster][i] = uint(rb.blocks[0].qs[i]);
+            } else {
+                const uint block_index = expert * uint(pc.expert_stride_blocks) +
+                    row_block;
+                if ((lane & 7u) == 0u) sw_d[cluster] = uint(pc.w.blocks[block_index].d);
+                for (uint i = pack; i < 96u; i += 8u)
+                    sw_qs[cluster][i] = uint(pc.w.blocks[block_index].qs[i]);
+            }
+        }
+        barrier();
+
+        if (row_valid && expert_valid) {
+            const float wd = f16_bits(uint16_t(sw_d[cluster]));
+            const float scale_d0 = wd * sx_d[0];
+            const float scale_d1 = wd * sx_d[1];
+            int block_sum0 = 0;
+            int block_sum1 = 0;
+            for (uint ib32 = 0u; ib32 < 8u; ib32++) {
+                const uint gas_offset = 64u + ib32 * 4u;
+                const uint aux = sw_qs[cluster][gas_offset + 0u] |
+                                 (sw_qs[cluster][gas_offset + 1u] << 8u) |
+                                 (sw_qs[cluster][gas_offset + 2u] << 16u) |
+                                 (sw_qs[cluster][gas_offset + 3u] << 24u);
+                const int ls = int(2u * (aux >> 28u) + 1u);
+                const uint group = pack >> 1u;
+                const uint half_id = pack & 1u;
+                const uint grid_index = ib32 * 8u + group * 2u + half_id;
+                const uint grid = IQ3XXS_GRID[sw_qs[cluster][grid_index]];
+                const uint sign_code = (aux >> (7u * group)) & 127u;
+                const uint signs = iq3xxs_signs(sign_code);
+                uint qpack = 0u;
+                uint x0bits = 0u;
+                uint x1bits = 0u;
+                for (uint k = 0u; k < 4u; k++) {
+                    const uint q = (grid >> (8u * k)) & 255u;
+                    const uint sign_bit = half_id * 4u + k;
+                    const int signed_q = (signs & (1u << sign_bit)) != 0u
+                        ? -int(q) : int(q);
+                    const uint value = ib32 * 32u + group * 8u + half_id * 4u + k;
+                    qpack |= (uint(signed_q) & 255u) << (8u * k);
+                    x0bits |= (uint(sx_q[0][value]) & 255u) << (8u * k);
+                    x1bits |= (uint(sx_q[1][value]) & 255u) << (8u * k);
+                }
+                const int packed0 = dotPacked4x8EXT(int(qpack), int(x0bits));
+                const int packed1 = dotPacked4x8EXT(int(qpack), int(x1bits));
+                const int segment0 = subgroupClusteredAdd(packed0, 8u);
+                const int segment1 = subgroupClusteredAdd(packed1, 8u);
+                if (pack == 0u) {
+                    block_sum0 += segment0 * ls;
+                    block_sum1 += segment1 * ls;
+                }
+            }
+            if (pack == 0u) {
+                sumf0 += scale_d0 * float(block_sum0) * 0.25f;
+                sumf1 += scale_d1 * float(block_sum1) * 0.25f;
+            }
+        }
+        barrier();
+    }
+
+    if (row_valid && expert_valid && pack == 0u) {
+        pc.dst.data[(row0 * pc.n_slots + slot0) * pc.out_dim + row] = sumf0;
+        pc.dst.data[(row1 * pc.n_slots + slot1) * pc.out_dim + row] = sumf1;
+    }
+}

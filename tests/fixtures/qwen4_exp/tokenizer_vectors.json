@@ -1,0 +1,64 @@
+{
+  "description": "Qwen2 byte-level pre-tokenizer vectors; IDs are resolved from the model vocabulary.",
+  "revision_scope": "Qwen3.8-Flash-Next",
+  "vectors": [
+    {
+      "name": "ascii_words_punctuation",
+      "text": "hello, world!",
+      "pretokenized": ["hello", ",", " world", "!"],
+      "token_ids": [14556, 11, 1814, 0]
+    },
+    {
+      "name": "numbers_in_groups_of_three",
+      "text": "1234567",
+      "pretokenized": ["123", "456", "7"],
+      "token_ids": [16, 17, 18, 19, 20, 21, 22]
+    },
+    {
+      "name": "contractions",
+      "text": "we're I'll DON'T",
+      "pretokenized": ["we", "'re", " I'll", "'ll", " DON", "'T"],
+      "token_ids": [868, 2224, 353, 3172, 42803, 16813]
+    },
+    {
+      "name": "unicode_letters_and_marks",
+      "text": "Olá mundo — 東京",
+      "pretokenized": ["Olá", " mundo", " —", " 東京"],
+      "token_ids": [41304, 1886, 27429, 1892, 220, 115197]
+    },
+    {
+      "name": "newline_and_whitespace",
+      "text": "a\n\n  b",
+      "pretokenized": ["a", "\n\n", "  ", "b"],
+      "token_ids": [64, 1639, 1639, 256, 65]
+    }
+  ],
+  "special_tokens": [
+    "<|im_start|>",
+    "<|im_end|>",
+    "<think>",
+    "</think>",
+    "<tool_call>",
+    "</tool_call>",
+    "<tool_response>",
+    "</tool_response>"
+  ],
+  "special_token_ids": {
+    "<|im_start|>": 248045,
+    "<|im_end|>": 248046,
+    "<think>": 248068,
+    "</think>": 248069,
+    "<tool_call>": 248058,
+    "</tool_call>": 248059,
+    "<tool_response>": 248066,
+    "</tool_response>": 248067
+  },
+  "capture": {
+    "model": "Qwen3.8-Flash-Next-UD-Q2_K_XL",
+    "source_shard": "Qwen3.8-Flash-Next-UD-Q2_K_XL-00001-of-00003.gguf",
+    "tokenizer_vocab_size": 248320,
+    "bos_token_id": 248064,
+    "eos_token_id": 248046,
+    "ple_eos_token_id": 248044
+  }
+}

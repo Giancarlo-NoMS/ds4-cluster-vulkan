@@ -1,0 +1,168 @@
+// vk_matvec_q5_k_q8_k_tm2.comp — dedicated two-token Q5_K x Q8_K kernel for
+// the exact verify-band GDN frontend projections (QKV, gate, alpha, beta).
+//
+// The geometry and arithmetic are a verbatim copy of the production packed
+// activation + packed weight word kernel
+// (vk_matvec_q5_k_q8_k_dp4_rows4_packed_act_q5w.comp): four output rows per
+// workgroup, one 8-lane cluster per row, packed Q8_K LDS staging, qh/qs word
+// assembly, per-block clustered reduction in sublane 0 and the same output
+// write.  The only new property is the token loop: the eight qh words, the
+// thirty-two qs words and the block scales are loaded once per lane and
+// reused by both token columns, halving the Q5_K weight traffic of two
+// independent GEMVs while keeping each column's arithmetic independent.
+//
+// Selected only by the explicit GDN entry
+// (ds4_gpu_matmul_q5_k_q8_k_tm2_tensor) at n_tok == 2 when the production
+// packed-weight-word pipeline is the active contract; M=1 decode and
+// n_tok >= 16 keep their existing kernels.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+struct block_q5_k_words {
+    uint16_t d;
+    uint16_t dmin;
+    uint8_t scales[12];
+    uint qh_words[8];
+    uint qs_words[32];
+};
+
+// The uint[64] view is layout-compatible with the canonical Q8_K block:
+// float d (4 B), 256 activation bytes (256 B), and bsums (32 B).
+struct block_q8_k_packed {
+    float d;
+    uint qs[64];
+    int16_t bsums[16];
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ5KWords {
+    block_q5_k_words blocks[];
+};
+layout(buffer_reference, std430) readonly buffer RefQ8KPacked {
+    block_q8_k_packed blocks[];
+};
+layout(buffer_reference, std430) buffer RefF32Out { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefQ5KWords w;
+    RefQ8KPacked x;
+    RefF32Out dst;
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+shared uint sx_q_packed[2u * 64u];
+shared uint sx_d_bits[2u];
+
+float f16_bits(uint16_t bits) { return unpackFloat2x16(uint(bits)).x; }
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint cluster = lane >> 3u;
+    const uint sublane = lane & 7u;
+    const uint row = gl_WorkGroupID.x * 4u + cluster;
+    const uint tok0 = gl_WorkGroupID.y * 2u;
+    const bool row_valid = row < pc.out_dim;
+    const bool tok0_valid = tok0 < pc.n_tok;
+    const bool tok1_valid = (tok0 + 1u) < pc.n_tok;
+    const uint blocks_per_row = pc.in_dim / 256u;
+    const uint row_base = row * blocks_per_row;
+    float sumf[2];
+    sumf[0] = 0.0f;
+    sumf[1] = 0.0f;
+
+    for (uint block = 0u; block < blocks_per_row; block++) {
+        if (lane == 0u) {
+            sx_d_bits[0] = tok0_valid
+                ? floatBitsToUint(pc.x.blocks[tok0 * blocks_per_row + block].d)
+                : 0u;
+            sx_d_bits[1] = tok1_valid
+                ? floatBitsToUint(
+                      pc.x.blocks[(tok0 + 1u) * blocks_per_row + block].d)
+                : 0u;
+        }
+
+        // Preserve the promoted packed Q8_K activation LDS path exactly,
+        // staged for both token columns before the barrier.
+        sx_q_packed[lane] = tok0_valid
+            ? pc.x.blocks[tok0 * blocks_per_row + block].qs[lane] : 0u;
+        sx_q_packed[32u + lane] = tok0_valid
+            ? pc.x.blocks[tok0 * blocks_per_row + block].qs[32u + lane] : 0u;
+        sx_q_packed[64u + lane] = tok1_valid
+            ? pc.x.blocks[(tok0 + 1u) * blocks_per_row + block].qs[lane]
+            : 0u;
+        sx_q_packed[96u + lane] = tok1_valid
+            ? pc.x.blocks[(tok0 + 1u) * blocks_per_row + block].qs[
+                  32u + lane]
+            : 0u;
+        barrier();
+
+        if (row_valid) {
+            const uint wb = row_base + block;
+            const uint group = sublane;
+            uint sc;
+            uint mn;
+            if (group < 4u) {
+                sc = uint(pc.w.blocks[wb].scales[group] & 63u);
+                mn = uint(pc.w.blocks[wb].scales[group + 4u] & 63u);
+            } else {
+                sc = uint(pc.w.blocks[wb].scales[group + 4u] & 15u) |
+                     (uint(pc.w.blocks[wb].scales[group - 4u] >> 6u) << 4u);
+                mn = uint(pc.w.blocks[wb].scales[group + 4u] >> 4u) |
+                     (uint(pc.w.blocks[wb].scales[group] >> 6u) << 4u);
+            }
+            const uint ql_base = (group >> 1u) * 32u;
+            const uint q_shift = (group & 1u) * 4u;
+            const uint x_group = group * 32u;
+            const float d = f16_bits(pc.w.blocks[wb].d) * float(sc);
+            const float minv = f16_bits(pc.w.blocks[wb].dmin) * float(mn);
+
+            /* One weight word load per lane per block, reused by both
+             * token columns.  The qh/qs words and scales are token
+             * independent. */
+            [[unroll]] for (uint t = 0u; t < 2u; t++) {
+                if (t == 0u ? !tok0_valid : !tok1_valid) continue;
+                int weighted = 0;
+                int xsum = 0;
+                [[unroll]] for (uint j = 0u; j < 32u; j += 4u) {
+                    const uint qh_word = pc.w.blocks[wb].qh_words[j >> 2u];
+                    const uint qs_word = pc.w.blocks[wb].qs_words[
+                        (ql_base + j) >> 2u];
+                    const uint qlow = (qs_word >> q_shift) & 0x0f0f0f0fu;
+                    const uint qhigh =
+                        ((qh_word >> group) & 0x01010101u) << 4u;
+                    const uint qpack = qlow | qhigh;
+                    const uint xbits =
+                        sx_q_packed[t * 64u + ((x_group + j) >> 2u)];
+                    weighted += dotPacked4x8EXT(int(qpack), int(xbits));
+                    xsum += int(int8_t(xbits & 255u));
+                    xsum += int(int8_t((xbits >> 8u) & 255u));
+                    xsum += int(int8_t((xbits >> 16u) & 255u));
+                    xsum += int(int8_t((xbits >> 24u) & 255u));
+                }
+                const float xd = uintBitsToFloat(sx_d_bits[t]);
+                const float local = (d * float(weighted) -
+                                     minv * float(xsum)) * xd;
+                const float cluster_sum = subgroupClusteredAdd(local, 8u);
+                if (sublane == 0u) sumf[t] += cluster_sum;
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint t = 0u; t < 2u; t++) {
+        if (row_valid && sublane == 0u && (tok0 + t) < pc.n_tok)
+            pc.dst.data[(tok0 + t) * pc.out_dim + row] = sumf[t];
+    }
+}

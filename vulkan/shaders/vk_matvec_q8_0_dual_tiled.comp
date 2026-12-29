@@ -1,0 +1,172 @@
+// vk_matvec_q8_0_dual_tiled.comp — token-tiled fused Q+indexer-Q projection
+// (plan_prefill.md; prefill path, n_tok >= 32).
+//
+// Mirror of vk_matvec_q8_0_tiled.comp (OT-5.3) with BOTH output projections
+// stacked in one dispatch: one wave32 per (2 stacked rows, 32-token tile).
+// Each row maps independently into {dst0 (attn_q_b), dst1 (indexer_attn_q_b)}
+// through the stacked space s -> (s < ne01_0) ? dst0[s] : dst1[s - ne01_0].
+//
+// The x vec4s are loaded ONCE per block iteration and reused by BOTH rows:
+// vs two separate tiled dispatches this halves the x L2/DRAM read traffic
+// for the paired portion of the stacked space and saves a launch + barrier
+// per layer per chunk. Weight bytes are unchanged (each row reads its own
+// weight row once, held in registers across the 32 tokens).
+//
+// Per output row the accumulation is IDENTICAL to the baseline/tiled Q8_0
+// kernels: same blocks in the same order, same 8-value slices per lane,
+// same f16(d) scaling, same final subgroupAdd tree -> bit-exact by
+// construction. Invalid/odd tail rows use zero weights and masked stores.
+//
+// Local size 32 (one wave). Host guard: n_tok >= 32 and
+// ne01_0 + ne01_1 >= 2. 64 accumulators (2 rows x 32 tokens) — same VGPR
+// budget as the single-output tiled kernel.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_NV_explicit_typecast : require
+
+struct block_q8_0 {
+    uint16_t d;      // f16 scale bits (2 bytes)
+    int8_t   qs[32]; // 32 int8 weights
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ8Blocks {
+    block_q8_0 blocks[];
+};
+
+layout(buffer_reference, std430) readonly buffer RefF32v4 {
+    vec4 data[];
+};
+
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+/* Same push layout as vk_matvec_q8_0_dual.comp (56 B). */
+layout(push_constant, std430) uniform PC {
+    RefQ8Blocks w0;
+    RefF32v4    x;
+    RefF32Out   dst0;
+    RefQ8Blocks w1;
+    RefF32Out   dst1;
+    uint ne00;
+    uint ne01_0;
+    uint ne01_1;
+    uint n_tok;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint ix = lane / 4u;   // 0..7 block groups (baseline mapping)
+    const uint il = lane % 4u;   // 0..3 lanes within a group
+
+    const uint total = pc.ne01_0 + pc.ne01_1;
+    const uint s0 = gl_WorkGroupID.x * 2u;
+    const uint s1 = s0 + 1u;
+    if (s0 >= total) return;
+    const bool has_s1 = s1 < total;
+
+    /* Stacked -> (output buffer, row) mapping for both rows of the pair. */
+    const bool r0_is0 = s0 < pc.ne01_0;
+    const uint r0 = r0_is0 ? s0 : s0 - pc.ne01_0;      // always valid
+    bool r1_is0 = false;
+    uint r1 = 0u;
+    bool v1 = false;
+    if (has_s1) {
+        r1_is0 = s1 < pc.ne01_0;
+        r1 = r1_is0 ? s1 : s1 - pc.ne01_0;
+        v1 = r1_is0 || (r1 < pc.ne01_1);
+    }
+
+    const uint nb = pc.ne00 / 32u;
+    const uint tile = gl_WorkGroupID.y;
+    const uint t0 = tile * 32u;
+    const uint n_tok = min(pc.n_tok - t0, 32u);
+
+    /* Per-row weight base selection (uniform per workgroup). */
+    RefQ8Blocks wb0 = r0_is0 ? pc.w0 : pc.w1;
+    RefQ8Blocks wb1 = r1_is0 ? pc.w0 : pc.w1;
+
+    /* 64 accumulators: 2 rows x 32 tokens. */
+    float acc[64];
+    for (uint t = 0u; t < 64u; t++) acc[t] = 0.0f;
+
+    for (uint ib = ix; ib < nb; ib += 8u) {
+        /* Both rows' 8 qs values of this block + scales: loaded ONCE,
+         * reused for all 32 tokens (invalid row 1 stays zero). */
+        const uint b0 = r0 * nb + ib;
+        const int r0q0 = int(wb0.blocks[b0].qs[il * 8u + 0u]);
+        const int r0q1 = int(wb0.blocks[b0].qs[il * 8u + 1u]);
+        const int r0q2 = int(wb0.blocks[b0].qs[il * 8u + 2u]);
+        const int r0q3 = int(wb0.blocks[b0].qs[il * 8u + 3u]);
+        const int r0q4 = int(wb0.blocks[b0].qs[il * 8u + 4u]);
+        const int r0q5 = int(wb0.blocks[b0].qs[il * 8u + 5u]);
+        const int r0q6 = int(wb0.blocks[b0].qs[il * 8u + 6u]);
+        const int r0q7 = int(wb0.blocks[b0].qs[il * 8u + 7u]);
+        const float d0 =
+            float(unpackFloat2x16(uint(wb0.blocks[b0].d)).x);
+
+        int r1q0 = 0, r1q1 = 0, r1q2 = 0, r1q3 = 0;
+        int r1q4 = 0, r1q5 = 0, r1q6 = 0, r1q7 = 0;
+        float d1 = 0.0f;
+        if (has_s1 && v1) {
+            const uint b1 = r1 * nb + ib;
+            r1q0 = int(wb1.blocks[b1].qs[il * 8u + 0u]);
+            r1q1 = int(wb1.blocks[b1].qs[il * 8u + 1u]);
+            r1q2 = int(wb1.blocks[b1].qs[il * 8u + 2u]);
+            r1q3 = int(wb1.blocks[b1].qs[il * 8u + 3u]);
+            r1q4 = int(wb1.blocks[b1].qs[il * 8u + 4u]);
+            r1q5 = int(wb1.blocks[b1].qs[il * 8u + 5u]);
+            r1q6 = int(wb1.blocks[b1].qs[il * 8u + 6u]);
+            r1q7 = int(wb1.blocks[b1].qs[il * 8u + 7u]);
+            d1 = float(unpackFloat2x16(uint(wb1.blocks[b1].d)).x);
+        }
+        const uint e0b = ib * 32u + il * 8u;   /* element offset in x */
+
+        for (uint t = 0u; t < n_tok; t++) {
+            const uint e0 = (t0 + t) * pc.ne00 + e0b;
+            const vec4 yl0 = pc.x.data[e0 / 4u];        /* 128-bit loads */
+            const vec4 yl1 = pc.x.data[e0 / 4u + 1u];
+            const float sumq0 = float(r0q0) * yl0.x + float(r0q1) * yl0.y +
+                                float(r0q2) * yl0.z + float(r0q3) * yl0.w +
+                                float(r0q4) * yl1.x + float(r0q5) * yl1.y +
+                                float(r0q6) * yl1.z + float(r0q7) * yl1.w;
+            acc[t] += d0 * sumq0;
+            if (has_s1 && v1) {
+                const float sumq1 = float(r1q0) * yl0.x + float(r1q1) * yl0.y +
+                                    float(r1q2) * yl0.z + float(r1q3) * yl0.w +
+                                    float(r1q4) * yl1.x + float(r1q5) * yl1.y +
+                                    float(r1q6) * yl1.z + float(r1q7) * yl1.w;
+                acc[32u + t] += d1 * sumq1;
+            }
+        }
+    }
+
+    /* Per-token subgroupAdd (same tree as the baseline) + lane-0 store,
+     * each row to its own output buffer. */
+    for (uint t = 0u; t < n_tok; t++) {
+        const float sv0 = subgroupAdd(acc[t]);
+        if (lane == 0u) {
+            if (r0_is0)
+                pc.dst0.data[(t0 + t) * pc.ne01_0 + r0] = sv0;
+            else
+                pc.dst1.data[(t0 + t) * pc.ne01_1 + r0] = sv0;
+        }
+        if (has_s1 && v1) {
+            const float sv1 = subgroupAdd(acc[32u + t]);
+            if (lane == 0u) {
+                if (r1_is0)
+                    pc.dst0.data[(t0 + t) * pc.ne01_0 + r1] = sv1;
+                else
+                    pc.dst1.data[(t0 + t) * pc.ne01_1 + r1] = sv1;
+            }
+        }
+    }
+}

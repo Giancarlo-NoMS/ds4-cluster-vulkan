@@ -1,0 +1,93 @@
+// Experimental fused Q8_0 INT8-WMMA path: keep INT32 block partials in LDS,
+// apply the two FP16 block scales immediately, and accumulate FP32 output.
+// This avoids the global partial tensor and the second dispatch used by the
+// first isolated candidate.
+
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_NV_explicit_typecast : require
+
+layout(buffer_reference, std430) readonly buffer RefI8 { int8_t data[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t data[]; };
+layout(buffer_reference, std430) writeonly buffer RefF32 { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefI8 a;          // signed int8 [Mp x Kp]
+    RefI8 b;          // signed int8 [Kp x Np], transposed persistent repack
+    RefU16 a_scale;   // fp16 [M x blocks]
+    RefU16 b_scale;   // fp16 [N x blocks]
+    RefF32 dst;       // fp32 [M x N]
+    uint m;
+    uint n;
+    uint k;
+    uint mp;
+    uint np;
+    uint kp;
+    uint blocks;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> cm_a;
+coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> cm_b;
+coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cm_c;
+
+shared int block_dot[256];
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint tile_col = gl_WorkGroupID.x;
+    const uint tile_row = gl_WorkGroupID.y;
+    const uint row0 = tile_row * 16u;
+    const uint col0 = tile_col * 16u;
+    if (row0 >= pc.m || col0 >= pc.n) return;
+
+    float acc[8];
+    for (uint j = 0u; j < 8u; j++) acc[j] = 0.0f;
+    const uint a0 = row0 * pc.kp;
+    const uint b0 = col0;
+    for (uint block = 0u; block < pc.blocks; block++) {
+        const uint k0 = block * 32u;
+        cm_c = coopmat<int, gl_ScopeSubgroup, 16, 16,
+                       gl_MatrixUseAccumulator>(0);
+        coopMatLoad(cm_a, pc.a.data, a0 + k0, pc.kp,
+                    gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(cm_b, pc.b.data, k0 * pc.np + b0, pc.np,
+                    gl_CooperativeMatrixLayoutRowMajor);
+        cm_c = coopMatMulAdd(cm_a, cm_b, cm_c);
+        coopMatLoad(cm_a, pc.a.data, a0 + k0 + 16u, pc.kp,
+                    gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(cm_b, pc.b.data, (k0 + 16u) * pc.np + b0, pc.np,
+                    gl_CooperativeMatrixLayoutRowMajor);
+        cm_c = coopMatMulAdd(cm_a, cm_b, cm_c);
+        coopMatStore(cm_c, block_dot, 0u, 16u,
+                     gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+
+        for (uint j = 0u; j < 8u; j++) {
+            const uint e = lane * 8u + j;
+            const uint r = e / 16u;
+            const uint c = e & 15u;
+            const float as = unpackFloat2x16(uint(
+                pc.a_scale.data[(row0 + r) * pc.blocks + block])).x;
+            const float bs = unpackFloat2x16(uint(
+                pc.b_scale.data[(col0 + c) * pc.blocks + block])).x;
+            acc[j] += float(block_dot[e]) * as * bs;
+        }
+        barrier();
+    }
+
+    for (uint j = 0u; j < 8u; j++) {
+        const uint e = lane * 8u + j;
+        const uint r = e / 16u;
+        const uint c = e & 15u;
+        pc.dst.data[(row0 + r) * pc.n + col0 + c] = acc[j];
+    }
+}

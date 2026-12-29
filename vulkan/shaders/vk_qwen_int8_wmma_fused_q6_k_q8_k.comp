@@ -1,0 +1,161 @@
+// Qwen prefill-only Q6_K x Q8_K cooperative-matrix path.
+//
+// Q6_K has one signed scale for every 16 values inside its 256-value block.
+// The scale therefore cannot be applied after one 16x256x16 integer dot.  A
+// tile executes one signed INT8 WMMA K=16 product per Q6 scale group, applies
+// that int8 scale to the exact INT32 partial, and only then converts the
+// block's integer sum to FP32.  This preserves the quantized arithmetic and
+// avoids both full-FP16 weight materialization and FP32 reassociation across
+// independently scaled Q6 groups.
+
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_NV_explicit_typecast : require
+
+// Layout-compatible view of the canonical 292-byte Q8_K activation block:
+// float d, 256 signed activation bytes stored as 64 uint words, and bsums.
+struct block_q8_k_packed {
+    float d;
+    uint qs[64];
+    int16_t bsums[16];
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ8KPacked {
+    block_q8_k_packed blocks[];
+};
+layout(buffer_reference, std430) readonly buffer RefI8 {
+    int8_t data[];
+};
+layout(buffer_reference, std430) readonly buffer RefI8Scale {
+    int8_t data[];
+};
+layout(buffer_reference, std430) readonly buffer RefU16 {
+    uint16_t data[];
+};
+layout(buffer_reference, std430) writeonly buffer RefF32 {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefQ8KPacked x; // canonical Q8_K [M x (K/256)] activation blocks
+    RefI8 b;        // signed Q6 values [Kp x Np], transposed
+    RefI8Scale scale; // int8 [N x blocks x 16], Q6 per-group scales
+    RefU16 d;       // fp16 [N x blocks], Q6 block d
+    RefF32 dst;     // fp32 [M x N]
+    uint m;
+    uint n;
+    uint k;
+    uint np;
+    uint blocks;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> cm_a;
+coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> cm_b;
+coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cm_c;
+
+// One full 16x256 activation tile is reused by all sixteen Q6 scale groups.
+// The partial and weighted arrays are shared because a cooperative matrix is
+// distributed across the subgroup and must be materialized before its
+// per-column Q6 scale can be applied.
+shared int8_t a_tile[4096];
+shared int partial[256];
+shared int weighted[256];
+
+float f16_bits(uint16_t bits) {
+    return unpackFloat2x16(uint(bits)).x;
+}
+
+int8_t q8_byte(const block_q8_k_packed b, uint index) {
+    const uint word = b.qs[index >> 2u];
+    return int8_t((word >> ((index & 3u) * 8u)) & 0xffu);
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint tile_col = gl_WorkGroupID.x;
+    const uint tile_row = gl_WorkGroupID.y;
+    const uint row0 = tile_row * 16u;
+    const uint col0 = tile_col * 16u;
+    if (row0 >= pc.m || col0 >= pc.n) return;
+
+    float acc[8];
+    for (uint j = 0u; j < 8u; j++) acc[j] = 0.0f;
+
+    for (uint block = 0u; block < pc.blocks; block++) {
+        // Stage all 16 activation rows once.  A lane owns 128 byte loads;
+        // every workgroup invocation participates before WMMA loads begin.
+        for (uint e = lane; e < 4096u; e += 32u) {
+            const uint r = e / 256u;
+            const uint c = e & 255u;
+            const block_q8_k_packed xb = pc.x.blocks[
+                (row0 + r) * pc.blocks + block];
+            a_tile[e] = q8_byte(xb, c);
+        }
+        memoryBarrierShared();
+        barrier();
+
+        for (uint j = 0u; j < 8u; j++) {
+            const uint e = lane * 8u + j;
+            weighted[e] = 0;
+        }
+        memoryBarrierShared();
+        barrier();
+
+        for (uint group = 0u; group < 16u; group++) {
+            cm_c = coopmat<int, gl_ScopeSubgroup, 16, 16,
+                           gl_MatrixUseAccumulator>(0);
+            coopMatLoad(cm_a, a_tile, group * 16u, 256u,
+                        gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(cm_b, pc.b.data,
+                        (block * 256u + group * 16u) * pc.np + col0,
+                        pc.np, gl_CooperativeMatrixLayoutRowMajor);
+            cm_c = coopMatMulAdd(cm_a, cm_b, cm_c);
+            coopMatStore(cm_c, partial, 0u, 16u,
+                         gl_CooperativeMatrixLayoutRowMajor);
+            memoryBarrierShared();
+            barrier();
+
+            // Q6 scale is integer and belongs to this exact K=16 partial.
+            // Keep this product in INT32; all 16 group contributions for a
+            // block are summed before the single FP32 d_x*d_w conversion.
+            for (uint j = 0u; j < 8u; j++) {
+                const uint e = lane * 8u + j;
+                const uint r = e / 16u;
+                const uint c = e & 15u;
+                const uint scale_index =
+                    ((col0 + c) * pc.blocks + block) * 16u + group;
+                weighted[e] += partial[e] * int(pc.scale.data[scale_index]);
+            }
+            memoryBarrierShared();
+            barrier();
+        }
+
+        for (uint j = 0u; j < 8u; j++) {
+            const uint e = lane * 8u + j;
+            const uint r = e / 16u;
+            const uint c = e & 15u;
+            const float d = f16_bits(pc.d.data[
+                (col0 + c) * pc.blocks + block]) *
+                pc.x.blocks[(row0 + r) * pc.blocks + block].d;
+            acc[j] += d * float(weighted[e]);
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+
+    for (uint j = 0u; j < 8u; j++) {
+        const uint e = lane * 8u + j;
+        const uint r = e / 16u;
+        const uint c = e & 15u;
+        pc.dst.data[(row0 + r) * pc.n + col0 + c] = acc[j];
+    }
+}

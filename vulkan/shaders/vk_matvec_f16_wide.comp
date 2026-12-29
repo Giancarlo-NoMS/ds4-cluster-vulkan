@@ -1,0 +1,85 @@
+// vk_matvec_f16_wide.comp — f16-weight matvec, wide geometry (256 lanes/row).
+//
+// Same math as vk_matvec_f16.comp (fp32 accumulation of f16(w) * f32(x),
+// push-constant ABI, grid = (out_dim, n_tok)) but the row is reduced by two
+// subgroup stages plus LDS instead of a single 32-lane subgroupAdd.  The
+// narrow kernel iterates in_dim/128 times per lane with a serial accumulator,
+// which is latency-bound at n_tok=1 (HC 16384->24 measured ~42 us/dispatch
+// aggregate in the decode profile); 256 lanes cut that to in_dim/1024.
+//
+// The reduction order changes, so the result can differ from the narrow
+// kernel by a last-ULP rounding; the path is selected only for the DeepSeek
+// HC/F16 M=1 shapes by the engine and qualified by logits/trajectory.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t data[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t data[]; };
+layout(buffer_reference, std430) readonly buffer RefF32 { vec4 data[]; };
+layout(buffer_reference, std430) buffer RefF32W { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefU64  w64;    // f16 weights, uint64 view (4 halfs per u64)
+    RefU16  w16;    // f16 weights, uint16 view (tail)
+    RefF32  x;      // f32 activations (n_tok x in_dim), vec4 view
+    RefF32W dst;    // f32 output (n_tok x out_dim)
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    uint pad;
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+const uint WIDE_LANES = 256u;
+const uint WIDE_WARPS = WIDE_LANES / 32u;
+shared float s_part[WIDE_WARPS];
+
+vec4 f16x4_to_f32_w(uint64_t q) {
+    const uvec2 halves = unpackUint2x32(q);
+    return vec4(unpackFloat2x16(halves.x), unpackFloat2x16(halves.y));
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.x;
+    const uint tok = gl_WorkGroupID.y;
+    const uint wid = gl_SubgroupID;
+    const uint wlane = gl_SubgroupInvocationID;
+    if (row >= pc.out_dim || tok >= pc.n_tok) return;
+
+    const uint wrow = row * pc.in_dim;
+    const uint xrow = tok * pc.in_dim;
+
+    float sumf = 0.0f;
+
+    /* main loop: 256 lanes x 4 floats = 1024 K elements per iteration */
+    const uint main_end = pc.in_dim & ~1023u;
+    for (uint base = 0u; base < main_end; base += 1024u) {
+        const vec4 xv = pc.x.data[(xrow + base) / 4u + lane];
+        const uint64_t wq = pc.w64.data[(wrow + base) / 4u + lane];
+        sumf += dot(f16x4_to_f32_w(wq), xv);
+    }
+
+    /* tail: in_dim % 1024, one element per lane per step */
+    for (uint e0 = main_end + lane; e0 < pc.in_dim; e0 += WIDE_LANES) {
+        const float h = float(unpackFloat2x16(uint(pc.w16.data[wrow + e0])).x);
+        sumf += h * pc.x.data[(xrow + e0) / 4u][e0 % 4u];
+    }
+
+    sumf = subgroupAdd(sumf);
+    if (wlane == 0u) s_part[wid] = sumf;
+    barrier();
+    if (wid == 0u) {
+        float total = wlane < WIDE_WARPS ? s_part[wlane] : 0.0f;
+        total = subgroupAdd(total);
+        if (wlane == 0u) s_part[0] = total;
+    }
+    barrier();
+    if (lane == 0u) pc.dst.data[tok * pc.out_dim + row] = s_part[0];
+}

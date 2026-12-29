@@ -1,0 +1,58 @@
+// vk_get_rows_q8_0.comp — Q8_0 embedding row gather, mirror of Metal
+// kernel_get_rows_q8_0_f32: out[t][d] = f16(d_block) * qs[d%32] for the
+// weight row of tokens[t]. One threadgroup per (block, token).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+struct block_q8_0 {
+    uint16_t d;      /* f16 scale bits */
+    int8_t   qs[32];
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ8 {
+    block_q8_0 blocks[];
+};
+layout(buffer_reference, std430) readonly buffer RefI32 {
+    int v[];
+};
+layout(buffer_reference, std430) buffer RefF32W {
+    float v[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefQ8 src0;      /* f32 table [n_vocab][n_embd] as Q8_0 rows */
+    RefI32 src1;     /* i32 [n_tokens] token ids */
+    RefF32W dst;     /* f32 [n_tokens][n_embd] */
+    uint n_vocab;
+    uint n_tokens;
+    uint n_embd;
+    uint src_row_bytes;  /* 34 * n_embd/32 */
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint block = gl_WorkGroupID.x;
+    const uint tok_i = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x;
+    if (tok_i >= pc.n_tokens) return;
+
+    const int token = pc.src1.v[tok_i];
+    if (token < 0 || uint(token) >= pc.n_vocab) return;
+
+    const uint nb = pc.src_row_bytes / 34u;
+    if (block >= nb) return;
+
+    const uint qb = uint(token) * nb + block;
+    const float d = float(unpackFloat2x16(uint(pc.src0.blocks[qb].d)).x);
+    const uint i0 = block * 32u;
+    const uint idx = i0 + tid;
+    if (idx < pc.n_embd) {
+        pc.dst.v[tok_i * pc.n_embd + idx] =
+            d * float(pc.src0.blocks[qb].qs[tid]);
+    }
+}

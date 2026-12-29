@@ -1,0 +1,71 @@
+// vk_matvec_f16.comp — f16-weight matvec (decode projections, HC paths).
+//
+// Mirrors Metal kernel_mul_mv_f32_f16 math: fp32 accumulation of
+// f16(weight) * f32(x) over the K dimension, one wave per output row.
+//
+// Load scheme (RDNA3-friendly, all aligned):
+//   - x: one vec4 (16B, aligned) per lane per iteration
+//   - w: one uint64 = 4 consecutive f16 halfs (8B, aligned)
+// Iteration covers 128 K elements (32 lanes x 4); tail handled scalar.
+// Reduction: single subgroupAdd (no LDS).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t data[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t data[]; };
+layout(buffer_reference, std430) readonly buffer RefF32 { vec4 data[]; };
+layout(buffer_reference, std430) buffer RefF32W { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefU64  w64;    // f16 weights, uint64 view (4 halfs per u64)
+    RefU16  w16;    // f16 weights, uint16 view (tail)
+    RefF32  x;      // f32 activations (n_tok x in_dim), vec4 view
+    RefF32W dst;    // f32 output (n_tok x out_dim)
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+vec4 f16x4_to_f32(uint64_t q) {
+    const uvec2 halves = unpackUint2x32(q);
+    return vec4(unpackFloat2x16(halves.x), unpackFloat2x16(halves.y));
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.x;
+    const uint tok = gl_WorkGroupID.y;
+    if (row >= pc.out_dim || tok >= pc.n_tok) return;
+
+    const uint wrow = row * pc.in_dim;
+    const uint xrow = tok * pc.in_dim;
+
+    float sumf = 0.0f;
+
+    /* main loop: 128 K elements per iteration, fully aligned */
+    const uint main_end = pc.in_dim & ~127u;
+    for (uint base = 0u; base < main_end; base += 128u) {
+        const vec4 xv = pc.x.data[(xrow + base) / 4u + lane];
+        const uint64_t wq = pc.w64.data[(wrow + base) / 4u + lane];
+        const vec4 wv = f16x4_to_f32(wq);
+        sumf += dot(wv, xv);
+    }
+
+    /* tail: in_dim % 128, one element per lane per step */
+    for (uint e0 = main_end + lane; e0 < pc.in_dim; e0 += 32u) {
+        const float h = float(unpackFloat2x16(uint(pc.w16.data[wrow + e0])).x);
+        sumf += h * pc.x.data[(xrow + e0) / 4u][e0 % 4u];
+    }
+
+    const float tot = subgroupAdd(sumf);
+    if (lane == 0u) pc.dst.data[tok * pc.out_dim + row] = tot;
+}

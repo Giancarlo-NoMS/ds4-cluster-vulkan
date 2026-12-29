@@ -1,0 +1,50 @@
+// vk_comp_store_one.comp — one-token compressor frontier store, mirror of
+// Metal kernel_dsv4_compressor_store_one.
+//
+// Appends one projected KV row and one score row into the rolling recurrent
+// state: dst_row = ratio==4 ? ratio + pos%ratio : pos%ratio; the score gets
+// the APE bias added (f32 or f16 model tensor). Grid = width threads.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) readonly buffer RefF16 { uint16_t v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 kv;      // f32 [width]
+    RefF32 sc;      // f32 [width]
+    RefF16 ape;     // f16 [ratio][width] (ape_type 1)
+    RefF32 ape32;   // f32 [ratio][width] (ape_type 0, same address)
+    RefF32W st_kv;  // f32 [state_rows][width]
+    RefF32W st_sc;  // f32 [state_rows][width]
+    uint width;
+    uint ratio;
+    uint pos;
+    uint ape_type;  // 0 = f32, 1 = f16
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    if (gid >= pc.width || pc.width == 0u || pc.ratio == 0u) return;
+
+    const uint pos_mod = pc.pos % pc.ratio;
+    const uint dst_row = pc.ratio == 4u ? pc.ratio + pos_mod : pos_mod;
+    const uint dst = dst_row * pc.width + gid;
+    const uint ape_i = pos_mod * pc.width + gid;
+
+    float ape_v;
+    if (pc.ape_type == 1u) {
+        ape_v = float(unpackFloat2x16(uint(pc.ape.v[ape_i])).x);
+    } else {
+        ape_v = pc.ape32.v[ape_i];
+    }
+
+    pc.st_kv.v[dst] = pc.kv.v[gid];
+    pc.st_sc.v[dst] = pc.sc.v[gid] + ape_v;
+}

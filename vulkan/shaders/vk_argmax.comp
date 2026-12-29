@@ -1,0 +1,90 @@
+// vk_argmax.comp — exact argmax over one row (sampling path).
+//
+// Two stages, both subgroup-only:
+//   stage 0: one wave per 1024-element chunk; lane-local max over 32
+//            elements, then a (value, index) reduction: lanes holding the
+//            wave max pack (index<<5 | lane) and subgroupMin picks the
+//            LOWEST ELEMENT INDEX among the max holders (tie -> lowest
+//            index, matching the CPU argmax). The chunk winner goes to
+//            scratch[chunk] = (value_bits, index).
+//   stage 1: one wave reduces scratch (n_chunks values) with the same
+//            key reduction — lowest global index among max holders.
+// n_comp need not be a multiple of 1024; tails are guarded.
+//
+// Why keys instead of ballot-FindLSB: the lowest *lane* holding the max is
+// not the lowest *element* with the max (a lane's first max can sit at
+// element 64 while another lane holds element 1), and in stage 1 the
+// chunk->lane mapping is c = lane + 32k (chunk 36 lives in lane 4, chunk 5
+// in lane 5). The packed-key subgroupMin reduces over (index, lane)
+// lexicographically, which is exactly "lowest index wins".
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float data[]; };
+layout(buffer_reference, std430) buffer RefU32 { uint data[]; };
+layout(buffer_reference, std430) buffer RefI32 { int data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 scores;   // f32 row of n_comp values
+    RefU32 scratch;  // stage 0 output: n_chunks x (value_bits, index)
+    RefI32 out_idx;  // final argmax index
+    uint n_comp;
+    uint stage;      // 0 = chunk stage, 1 = reduce stage
+    uint n_chunks;   // (n_comp + 1023) / 1024
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+
+    if (pc.stage == 0u) {
+        const uint chunk = gl_WorkGroupID.x;
+        if (chunk >= pc.n_chunks) return;
+        const uint base = chunk * 1024u;
+        const uint end = min(base + 1024u, pc.n_comp);
+
+        float lmax = -3.402823466e+38f;
+        uint lidx = 0u;
+        for (uint e = base + lane; e < end; e += 32u) {
+            const float v = pc.scores.data[e];
+            if (v > lmax || (v == lmax && e < base + lidx)) { lmax = v; lidx = e - base; }
+        }
+        const float wmax = subgroupMax(lmax);
+        /* min (index, lane) key among the lanes holding the wave max */
+        const bool inb = (base + lane) < end;
+        uint key = 0xFFFFFFFFu;
+        if (inb && lmax == wmax) key = (lidx << 5u) | lane;
+        const uint mkey = subgroupMin(key);
+        const uint melem = mkey >> 5u;
+        const uint mlane = mkey & 31u;
+        if (lane == mlane && mkey != 0xFFFFFFFFu) {
+            pc.scratch.data[2u * chunk + 0u] = floatBitsToUint(wmax);
+            pc.scratch.data[2u * chunk + 1u] = base + melem;
+        }
+    } else {
+        /* stage 1: reduce n_chunks winners (chunks map c = lane + 32k) */
+        float gmax = -3.402823466e+38f;
+        uint gidx = 0u;
+        for (uint c = lane; c < pc.n_chunks; c += 32u) {
+            const float v = uintBitsToFloat(pc.scratch.data[2u * c]);
+            const uint idx = pc.scratch.data[2u * c + 1u];
+            if (v > gmax || (v == gmax && idx < gidx)) { gmax = v; gidx = idx; }
+        }
+        const float wmax = subgroupMax(gmax);
+        /* min (index, lane) key among the lanes holding the wave max */
+        const bool inb = lane < pc.n_chunks;
+        uint key = 0xFFFFFFFFu;
+        if (inb && gmax == wmax) key = (gidx << 5u) | lane;
+        const uint mkey = subgroupMin(key);
+        const uint melem = mkey >> 5u;
+        const uint mlane = mkey & 31u;
+        if (lane == mlane && mkey != 0xFFFFFFFFu) {
+            pc.out_idx.data[0] = int(melem);
+        }
+    }
+}

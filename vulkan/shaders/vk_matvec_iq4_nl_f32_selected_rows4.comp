@@ -1,0 +1,137 @@
+// IQ4_NL selected down-projection — EXPERIMENTAL F32 64-lane path (decode N=1).
+// vk_matvec_iq4_nl_f32_selected_rows4.comp
+//
+// EXPERIMENTAL (AUDIT 2026-09-03, task 2).  NOT the promoted path.
+//   * one full 64-lane subgroup per output row (RADV PHOENIX: subgroup 64,
+//     forced via requiredSubgroupSize=64 in the experimental pipeline factory)
+//   * 4 output rows per workgroup (local_size 64 x 4)
+//   * native GGUF IQ4_NL weights, F32 direct activation (NO Q8_0), no OpSDot,
+//     no activation LDS, no barriers inside the K loop
+//   * expert base hoisted per workgroup (bases or stride mode)
+//   * subgroupAdd over the full 64 lanes; lane 0 of the row subgroup stores
+//
+// Numerics: intentionally NOT bit-identical to the Q8_0/int-dot control.
+// Selection: DS4_QWEN_EXPERIMENTAL_IQ4_F32_DECODE=1 (default OFF).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+struct block_iq4_nl { uint16_t d; uint8_t qs[16]; };
+
+layout(buffer_reference, std430) readonly buffer RefIQ4NL { block_iq4_nl blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefF32X { float v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) buffer RefF32Out { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefIQ4NL w;
+    RefF32X x;
+    RefU32 selected;
+    RefF32Out dst;
+    uint64_t expert_stride_blocks;
+    uint in_dim;
+    uint out_dim;
+    uint n_slots;
+    uint n_tokens;
+    uint n_total_experts;
+    RefU64 expert_bases;
+    uint use_expert_bases;
+    uint pad;
+} pc;
+
+layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+
+const int kvalues_iq4nl[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113);
+
+float f16_bits(uint16_t bits) { return unpackFloat2x16(uint(bits)).x; }
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;   // 0..63 (wave64 pipeline)
+    const uint row_in_group = gl_SubgroupID;     // 0..3
+    const uint row = gl_WorkGroupID.x * 4u + row_in_group;
+    const uint flat_id = gl_WorkGroupID.y;
+
+    const bool row_valid = row < pc.out_dim &&
+                           flat_id < pc.n_tokens * pc.n_slots;
+    const uint blocks_per_row = pc.in_dim / 32u;
+    const uint k_values = pc.in_dim;
+    const uint act_base = flat_id * k_values;    // [slot][k] F32
+
+    // Hoisted expert base/index (computed once per workgroup, stride mode or
+    // bases mode — same ownership contract as the control wrapper).
+    const uint expert = pc.selected.v[flat_id];
+    const bool expert_valid = expert < pc.n_total_experts;
+    uint64_t wb_abs = 0u;
+    uint w_idx0 = 0u;
+    const bool use_abs = pc.use_expert_bases != 0u;
+    if (use_abs) {
+        wb_abs = pc.expert_bases.v[expert] +
+                 uint64_t(row) * uint64_t(blocks_per_row) * 18u;
+    } else {
+        w_idx0 = expert * uint(pc.expert_stride_blocks) +
+                 row * blocks_per_row;
+    }
+
+    const uint per_lane = k_values / 64u;
+    const uint k0 = lane * per_lane;
+
+    float acc = 0.0f;
+
+    if (row_valid && expert_valid) {
+        const uint b0 = k0 / 32u;
+        const uint b1 = (k0 + per_lane - 1u) / 32u;
+        const uint byte0 = (k0 % 32u) / 2u;
+
+        float wd0, wd1;
+        uint8_t qb[24];
+        if (use_abs) {
+            RefIQ4NL wbb0 = RefIQ4NL(wb_abs + uint64_t(b0) * 18u);
+            RefIQ4NL wbb1 = RefIQ4NL(wb_abs + uint64_t(b1) * 18u);
+            wd0 = f16_bits(wbb0.blocks[0].d);
+            wd1 = f16_bits(wbb1.blocks[0].d);
+            for (uint j = 0u; j < per_lane / 2u; j++) {
+                const uint g = byte0 + j;
+                qb[j] = g < 16u ? wbb0.blocks[0].qs[g]
+                                : wbb1.blocks[0].qs[g - 16u];
+            }
+        } else {
+            const uint bi0 = w_idx0 + b0;
+            const uint bi1 = w_idx0 + b1;
+            wd0 = f16_bits(pc.w.blocks[bi0].d);
+            wd1 = f16_bits(pc.w.blocks[bi1].d);
+            for (uint j = 0u; j < per_lane / 2u; j++) {
+                const uint g = byte0 + j;
+                qb[j] = g < 16u ? pc.w.blocks[bi0].qs[g]
+                                : pc.w.blocks[bi1].qs[g - 16u];
+            }
+        }
+
+        for (uint i = 0u; i < per_lane; i++) {
+            const uint v = k0 + i;
+            const float act = pc.x.v[act_base + v];
+            const bool hi = (v % 2u) != 0u;
+            const uint b = v / 32u;
+            const uint local = (v % 32u) / 2u;
+            const uint qb_idx = (b == b0) ? (local - byte0)
+                                          : (local + 16u - byte0);
+            const float wd = (b == b0) ? wd0 : wd1;
+            const uint qindex = hi ? (uint(qb[qb_idx]) >> 4u)
+                                   : (uint(qb[qb_idx]) & 15u);
+            const float q = float(kvalues_iq4nl[qindex]);
+            acc += wd * q * act;
+        }
+    }
+
+    const float row_sum = subgroupAdd(acc);
+
+    if (row_valid && expert_valid && lane == 0u)
+        pc.dst.data[flat_id * pc.out_dim + row] = row_sum;
+}

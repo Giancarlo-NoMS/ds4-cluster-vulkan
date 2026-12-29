@@ -1,0 +1,182 @@
+ds4: Linux cuda backend set oom_score_adj=1000
+ds4: pipeline cache loaded (450064 bytes)
+ds4: Vulkan backend: AMD Radeon 760M Graphics (RADV PHOENIX) (device subgroup 64, pipelines subgroup 32, min host import align 4096, coopmat available)
+ds4: Vulkan backend: ds4_gpu_set_streaming_expert_cache_budget() not implemented yet
+ds4: TP expert shard (rank 0): mapping 219 spans, 51.56 GiB of 80.76 GiB
+ds4: vulkan model arena copy: 8.08 / 80.76 GiB
+ds4: vulkan model arena copy: 16.15 / 80.76 GiB
+ds4: vulkan model arena copy: 24.21 / 80.76 GiB
+ds4: vulkan model arena copy: 32.28 / 80.76 GiB
+ds4: vulkan model arena copy: 40.04 / 80.76 GiB
+ds4: vulkan model arena copy: 51.04 / 80.76 GiB
+ds4: Vulkan memory report spans: imported 55366811664 bytes across 132 spans (device AMD Radeon 760M Graphics (RADV PHOENIX))
+ds4:   span 0: host 0x7fa12be17000 +0x0 (0x21894000 bytes) gpu 0xffff800dc6400000 model
+ds4:   span 1: host 0x7fa14d6ab000 +0x0 (0xef9b8824 bytes) gpu 0xffff800cd6a00000 model
+ds4:   span 2: host 0x7fa23d064000 +0x0 (0xfae7afec bytes) gpu 0xffff800bdba00000 model
+ds4:   span 3: host 0x7fa337edf000 +0x0 (0x13b90000 bytes) gpu 0xffff800bc7e00000 model
+ds4:   span 4: host 0x7fa34ba6f000 +0x0 (0x191a0000 bytes) gpu 0xffff800baec00000 model
+ds4:   span 5: host 0x7fa364c0f000 +0x0 (0x13b90000 bytes) gpu 0xffff800b9b000000 model
+ds4:   span 6: host 0x7fa37879f000 +0x0 (0x13b90000 bytes) gpu 0xffff800b87400000 model
+ds4:   span 7: host 0x7fa38c32f000 +0x0 (0x191a0000 bytes) gpu 0xffff800b6e200000 model
+ds4:   span 8: host 0x7fa3a54cf000 +0x0 (0x13b90000 bytes) gpu 0xffff800b5a600000 model
+ds4:   span 9: host 0x7fa3b905f000 +0x0 (0x13b90000 bytes) gpu 0xffff800b46a00000 model
+ds4:   span 10: host 0x7fa3ccbef000 +0x0 (0x191a0000 bytes) gpu 0xffff800b2d800000 model
+ds4:   span 11: host 0x7fa3e5d8f000 +0x0 (0x13b90000 bytes) gpu 0xffff800b19c00000 model
+ds4:   span 12: host 0x7fa3f991f000 +0x0 (0x13b90000 bytes) gpu 0xffff800b06000000 model
+ds4:   span 13: host 0x7fa40d4af000 +0x0 (0x191a0000 bytes) gpu 0xffff800aece00000 model
+ds4:   span 14: host 0x7fa42664f000 +0x0 (0x13b90000 bytes) gpu 0xffff800ad9200000 model
+ds4:   span 15: host 0x7fa43a1df000 +0x0 (0x13b90000 bytes) gpu 0xffff800ac5600000 model
+ds4:   span 16: host 0x7fa44dd6f000 +0x0 (0x191a0000 bytes) gpu 0xffff800aac400000 model
+ds4:   span 17: host 0x7fa466f0f000 +0x0 (0x13b90000 bytes) gpu 0xffff800a98800000 model
+ds4:   span 18: host 0x7fa47aa9f000 +0x0 (0x13b90000 bytes) gpu 0xffff800a84c00000 model
+ds4:   span 19: host 0x7fa48e62f000 +0x0 (0x191a0000 bytes) gpu 0xffff800a6ba00000 model
+ds4:   span 20: host 0x7fa4a77cf000 +0x0 (0x13b90000 bytes) gpu 0xffff800a57e00000 model
+ds4:   span 21: host 0x7fa4bb35f000 +0x0 (0x13b90000 bytes) gpu 0xffff800a44200000 model
+ds4:   span 22: host 0x7fa4ceeef000 +0x0 (0x191a0000 bytes) gpu 0xffff800a2b000000 model
+ds4:   span 23: host 0x7fa4e808f000 +0x0 (0x13b90000 bytes) gpu 0xffff800a17400000 model
+ds4:   span 24: host 0x7fa4fbc1f000 +0x0 (0x13b90000 bytes) gpu 0xffff800a03800000 model
+ds4:   span 25: host 0x7fa50f7af000 +0x0 (0x191a0000 bytes) gpu 0xffff8009ea600000 model
+ds4:   span 26: host 0x7fa52894f000 +0x0 (0x13b90000 bytes) gpu 0xffff8009d6a00000 model
+ds4:   span 27: host 0x7fa53c4df000 +0x0 (0x13b90000 bytes) gpu 0xffff8009c2e00000 model
+ds4:   span 28: host 0x7fa55006f000 +0x0 (0x191a0000 bytes) gpu 0xffff8009a9c00000 model
+ds4:   span 29: host 0x7fa56920f000 +0x0 (0x13b90000 bytes) gpu 0xffff800996000000 model
+ds4:   span 30: host 0x7fa57cd9f000 +0x0 (0x13b90000 bytes) gpu 0xffff800982400000 model
+ds4:   span 31: host 0x7fa59092f000 +0x0 (0x191a0000 bytes) gpu 0xffff800969200000 model
+ds4:   span 32: host 0x7fa5a9acf000 +0x0 (0x13b90000 bytes) gpu 0xffff800955600000 model
+ds4:   span 33: host 0x7fa5bd65f000 +0x0 (0x13b90000 bytes) gpu 0xffff800941a00000 model
+ds4:   span 34: host 0x7fa5d11ef000 +0x0 (0x191a0000 bytes) gpu 0xffff800928800000 model
+ds4:   span 35: host 0x7fa5ea38f000 +0x0 (0x13b90000 bytes) gpu 0xffff800914c00000 model
+ds4:   span 36: host 0x7fa5fdf1f000 +0x0 (0x13b90000 bytes) gpu 0xffff800901000000 model
+ds4:   span 37: host 0x7fa611aaf000 +0x0 (0x191a0000 bytes) gpu 0xffff8008e7e00000 model
+ds4:   span 38: host 0x7fa62ac4f000 +0x0 (0x13b90000 bytes) gpu 0xffff8008d4200000 model
+ds4:   span 39: host 0x7fa63e7df000 +0x0 (0x13b90000 bytes) gpu 0xffff8008c0600000 model
+ds4:   span 40: host 0x7fa65236f000 +0x0 (0x191a0000 bytes) gpu 0xffff8008a7400000 model
+ds4:   span 41: host 0x7fa66b50f000 +0x0 (0x13b90000 bytes) gpu 0xffff800893800000 model
+ds4:   span 42: host 0x7fa67f09f000 +0x0 (0x13b90000 bytes) gpu 0xffff80087fc00000 model
+ds4:   span 43: host 0x7fa692c2f000 +0x0 (0x191a0000 bytes) gpu 0xffff800866a00000 model
+ds4:   span 44: host 0x7fa6abdcf000 +0x0 (0x13b90000 bytes) gpu 0xffff800852e00000 model
+ds4:   span 45: host 0x7fa6bf95f000 +0x0 (0x13b90000 bytes) gpu 0xffff80083f200000 model
+ds4:   span 46: host 0x7fa6d34ef000 +0x0 (0x191a0000 bytes) gpu 0xffff800826000000 model
+ds4:   span 47: host 0x7fa6ec68f000 +0x0 (0x13b90000 bytes) gpu 0xffff800812400000 model
+ds4:   span 48: host 0x7fa70021f000 +0x0 (0x13b90000 bytes) gpu 0xffff8007fe800000 model
+ds4:   span 49: host 0x7fa713daf000 +0x0 (0x191a0000 bytes) gpu 0xffff8007e5600000 model
+ds4:   span 50: host 0x7fa72cf4f000 +0x0 (0x13b90000 bytes) gpu 0xffff8007d1a00000 model
+ds4:   span 51: host 0x7fa740adf000 +0x0 (0x13b90000 bytes) gpu 0xffff8007bde00000 model
+ds4:   span 52: host 0x7fa75466f000 +0x0 (0x191a0000 bytes) gpu 0xffff8007a4c00000 model
+ds4:   span 53: host 0x7fa76d80f000 +0x0 (0x13b90000 bytes) gpu 0xffff800791000000 model
+ds4:   span 54: host 0x7fa78139f000 +0x0 (0x13b90000 bytes) gpu 0xffff80077d400000 model
+ds4:   span 55: host 0x7fa794f2f000 +0x0 (0x191a0000 bytes) gpu 0xffff800764200000 model
+ds4:   span 56: host 0x7fa7ae0cf000 +0x0 (0x13b90000 bytes) gpu 0xffff800750600000 model
+ds4:   span 57: host 0x7fa7c1c5f000 +0x0 (0x13b90000 bytes) gpu 0xffff80073ca00000 model
+ds4:   span 58: host 0x7fa7d57ef000 +0x0 (0x191a0000 bytes) gpu 0xffff800723800000 model
+ds4:   span 59: host 0x7fa7ee98f000 +0x0 (0x13b90000 bytes) gpu 0xffff80070fc00000 model
+ds4:   span 60: host 0x7fa80251f000 +0x0 (0x13b90000 bytes) gpu 0xffff8006fc000000 model
+ds4:   span 61: host 0x7fa8160af000 +0x0 (0x191a0000 bytes) gpu 0xffff8006e2e00000 model
+ds4:   span 62: host 0x7fa82f24f000 +0x0 (0x13b90000 bytes) gpu 0xffff8006cf200000 model
+ds4:   span 63: host 0x7fa842ddf000 +0x0 (0x13b90000 bytes) gpu 0xffff8006bb600000 model
+ds4:   span 64: host 0x7fa85696f000 +0x0 (0x191a0000 bytes) gpu 0xffff8006a2400000 model
+ds4:   span 65: host 0x7fa86fb0f000 +0x0 (0x13b90000 bytes) gpu 0xffff80068e800000 model
+ds4:   span 66: host 0x7fa88369f000 +0x0 (0x13b90000 bytes) gpu 0xffff80067ac00000 model
+ds4:   span 67: host 0x7fa89722f000 +0x0 (0x191a0000 bytes) gpu 0xffff800661a00000 model
+ds4:   span 68: host 0x7fa8b03cf000 +0x0 (0x13b90000 bytes) gpu 0xffff80064de00000 model
+ds4:   span 69: host 0x7fa8c3f5f000 +0x0 (0x13b90000 bytes) gpu 0xffff80063a200000 model
+ds4:   span 70: host 0x7fa8d7aef000 +0x0 (0x191a0000 bytes) gpu 0xffff800621000000 model
+ds4:   span 71: host 0x7fa8f0c8f000 +0x0 (0x13b90000 bytes) gpu 0xffff80060d400000 model
+ds4:   span 72: host 0x7fa90481f000 +0x0 (0x13b90000 bytes) gpu 0xffff8005f9800000 model
+ds4:   span 73: host 0x7fa9183af000 +0x0 (0x191a0000 bytes) gpu 0xffff8005e0600000 model
+ds4:   span 74: host 0x7fa93154f000 +0x0 (0x13b90000 bytes) gpu 0xffff8005cca00000 model
+ds4:   span 75: host 0x7fa9450df000 +0x0 (0x13b90000 bytes) gpu 0xffff8005b8e00000 model
+ds4:   span 76: host 0x7fa958c6f000 +0x0 (0x191a0000 bytes) gpu 0xffff80059fc00000 model
+ds4:   span 77: host 0x7fa971e0f000 +0x0 (0x13b90000 bytes) gpu 0xffff80058c000000 model
+ds4:   span 78: host 0x7fa98599f000 +0x0 (0x13b90000 bytes) gpu 0xffff800578400000 model
+ds4:   span 79: host 0x7fa99952f000 +0x0 (0x191a0000 bytes) gpu 0xffff80055f200000 model
+ds4:   span 80: host 0x7fa9b26cf000 +0x0 (0x13b90000 bytes) gpu 0xffff80054b600000 model
+ds4:   span 81: host 0x7fa9c625f000 +0x0 (0x13b90000 bytes) gpu 0xffff800537a00000 model
+ds4:   span 82: host 0x7fa9d9def000 +0x0 (0x191a0000 bytes) gpu 0xffff80051e800000 model
+ds4:   span 83: host 0x7fa9f2f8f000 +0x0 (0x13b90000 bytes) gpu 0xffff80050ac00000 model
+ds4:   span 84: host 0x7faa06b1f000 +0x0 (0x13b90000 bytes) gpu 0xffff8004f7000000 model
+ds4:   span 85: host 0x7faa1a6af000 +0x0 (0x191a0000 bytes) gpu 0xffff8004dde00000 model
+ds4:   span 86: host 0x7faa3384f000 +0x0 (0x13b90000 bytes) gpu 0xffff8004ca200000 model
+ds4:   span 87: host 0x7faa473df000 +0x0 (0x13b90000 bytes) gpu 0xffff8004b6600000 model
+ds4:   span 88: host 0x7faa5af6f000 +0x0 (0x191a0000 bytes) gpu 0xffff80049d400000 model
+ds4:   span 89: host 0x7faa7410f000 +0x0 (0x13b90000 bytes) gpu 0xffff800489800000 model
+ds4:   span 90: host 0x7faa87c9f000 +0x0 (0x13b90000 bytes) gpu 0xffff800475c00000 model
+ds4:   span 91: host 0x7faa9b82f000 +0x0 (0x191a0000 bytes) gpu 0xffff80045ca00000 model
+ds4:   span 92: host 0x7faab49cf000 +0x0 (0x13b90000 bytes) gpu 0xffff800448e00000 model
+ds4:   span 93: host 0x7faac855f000 +0x0 (0x13b90000 bytes) gpu 0xffff800435200000 model
+ds4:   span 94: host 0x7faadc0ef000 +0x0 (0x191a0000 bytes) gpu 0xffff80041c000000 model
+ds4:   span 95: host 0x7faaf528f000 +0x0 (0x13b90000 bytes) gpu 0xffff800408400000 model
+ds4:   span 96: host 0x7fab08e1f000 +0x0 (0x13b90000 bytes) gpu 0xffff8003f4800000 model
+ds4:   span 97: host 0x7fab1c9af000 +0x0 (0x191a0000 bytes) gpu 0xffff8003db600000 model
+ds4:   span 98: host 0x7fab35b4f000 +0x0 (0x13b90000 bytes) gpu 0xffff8003c7a00000 model
+ds4:   span 99: host 0x7fab496df000 +0x0 (0x13b90000 bytes) gpu 0xffff8003b3e00000 model
+ds4:   span 100: host 0x7fab5d26f000 +0x0 (0x191a0000 bytes) gpu 0xffff80039ac00000 model
+ds4:   span 101: host 0x7fab7640f000 +0x0 (0x13b90000 bytes) gpu 0xffff800387000000 model
+ds4:   span 102: host 0x7fab89f9f000 +0x0 (0x13b90000 bytes) gpu 0xffff800373400000 model
+ds4:   span 103: host 0x7fab9db2f000 +0x0 (0x191a0000 bytes) gpu 0xffff80035a200000 model
+ds4:   span 104: host 0x7fabb6ccf000 +0x0 (0x13b90000 bytes) gpu 0xffff800346600000 model
+ds4:   span 105: host 0x7fabca85f000 +0x0 (0x13b90000 bytes) gpu 0xffff800332a00000 model
+ds4:   span 106: host 0x7fabde3ef000 +0x0 (0x191a0000 bytes) gpu 0xffff800319800000 model
+ds4:   span 107: host 0x7fabf758f000 +0x0 (0x13b90000 bytes) gpu 0xffff800305c00000 model
+ds4:   span 108: host 0x7fac0b11f000 +0x0 (0x13b90000 bytes) gpu 0xffff8002f2000000 model
+ds4:   span 109: host 0x7fac1ecaf000 +0x0 (0x191a0000 bytes) gpu 0xffff8002d8e00000 model
+ds4:   span 110: host 0x7fac37e4f000 +0x0 (0x13b90000 bytes) gpu 0xffff8002c5200000 model
+ds4:   span 111: host 0x7fac4b9df000 +0x0 (0x13b90000 bytes) gpu 0xffff8002b1600000 model
+ds4:   span 112: host 0x7fac5f56f000 +0x0 (0x191a0000 bytes) gpu 0xffff800298400000 model
+ds4:   span 113: host 0x7fac7870f000 +0x0 (0x13b90000 bytes) gpu 0xffff800284800000 model
+ds4:   span 114: host 0x7fac8c29f000 +0x0 (0x13b90000 bytes) gpu 0xffff800270c00000 model
+ds4:   span 115: host 0x7fac9fe2f000 +0x0 (0x191a0000 bytes) gpu 0xffff800257a00000 model
+ds4:   span 116: host 0x7facb8fcf000 +0x0 (0x13b90000 bytes) gpu 0xffff800243e00000 model
+ds4:   span 117: host 0x7facccb5f000 +0x0 (0x13b90000 bytes) gpu 0xffff800230200000 model
+ds4:   span 118: host 0x7face06ef000 +0x0 (0x191a0000 bytes) gpu 0xffff800217000000 model
+ds4:   span 119: host 0x7facf988f000 +0x0 (0x13b90000 bytes) gpu 0xffff800203400000 model
+ds4:   span 120: host 0x7fad0d41f000 +0x0 (0x13b90000 bytes) gpu 0xffff8001ef800000 model
+ds4:   span 121: host 0x7fad20faf000 +0x0 (0x191a0000 bytes) gpu 0xffff8001d6600000 model
+ds4:   span 122: host 0x7fad3a14f000 +0x0 (0x13b90000 bytes) gpu 0xffff8001c2a00000 model
+ds4:   span 123: host 0x7fad4dcdf000 +0x0 (0x13b90000 bytes) gpu 0xffff8001aee00000 model
+ds4:   span 124: host 0x7fad6186f000 +0x0 (0x191a0000 bytes) gpu 0xffff800195c00000 model
+ds4:   span 125: host 0x7fad7aa0f000 +0x0 (0x13b90000 bytes) gpu 0xffff800182000000 model
+ds4:   span 126: host 0x7fad8e59f000 +0x0 (0x13b90000 bytes) gpu 0xffff80016e400000 model
+ds4:   span 127: host 0x7fada212f000 +0x0 (0x191a0000 bytes) gpu 0xffff800155200000 model
+ds4:   span 128: host 0x7fadbb2cf000 +0x0 (0x13b90000 bytes) gpu 0xffff800141600000 model
+ds4:   span 129: host 0x7fadcee5f000 +0x0 (0x13b90000 bytes) gpu 0xffff80012da00000 model
+ds4:   span 130: host 0x7fade29ef000 +0x0 (0x191a0000 bytes) gpu 0xffff800114800000 model
+ds4:   span 131: host 0x7fadfbb8f000 +0x0 (0x14470800 bytes) gpu 0xffff800100200000 model
+ds4: CUDA preparing model tensor mappings
+ds4: CUDA startup model preparation covered 8.20 GiB of tensor spans in 0.000s
+ds4: cuda backend initialized for graph diagnostics
+ds4: memory: KV 0.05 GiB (raw 0.04 + compressed 0.01) + buffers 0.00 GiB + resident model 51.56 GiB = 51.61 GiB planned
+ds4: memory detail: ctx=512 prefill_cap=512 raw_kv_rows=512 compressed_kv_rows=130 backend=cuda
+ds4-tp: waiting for worker on 0.0.0.0:50052 ...
+ds4-tp: rdma device rocep1s0f0 (port state 4)
+ds4-tp: worker connected, transport=rdma
+ds4: TP gate service rank 0, expert split 0/153 (flag-word arrival, spin release)
+tensor parallelism bound: rank 0, 60/40 expert split, rdma transportds4: memory: KV 0.05 GiB (raw 0.04 + compressed 0.01) + buffers 0.00 GiB = 0.05 GiB context
+ds4: memory detail: ctx=512 prefill_cap=512 raw_kv_rows=512 compressed_kv_rows=130 backend=cuda
+ds4: Q8_0 matvec LOAD_MODE=0 (0=scalar i8, 1=uvec4 windows)
+ds4: Vulkan backend: ds4_gpu_attn_q_b_f16_head_rms_rope_tail_tensor() not implemented yet
+ds4: Vulkan backend: ds4_gpu_attention_output_q8_batch_f16_tensor() not implemented yet
+ds4: MoE shaders OT-3 (bfe halves+unroll) (DS4_VK_MOE_LOAD_MODE=4)
+ds4: Vulkan backend: ds4_gpu_matmul_q8_0_f16_out_tensor() not implemented yet
+ds4-tp: timeout waiting for bulk RDMA round (4/11 recvs, send=1)
+ds4-tp: RDMA big gate seq 1 failed — TCP fallback, RDMA disabled for the session
+radv/amdgpu: The CS has been cancelled because the context is lost. This context is innocent.
+radv: GPUVM fault detected at address 0x80039abb8000.
+GCVM_L2_PROTECTION_FAULT_STATUS: 0x601031
+	 CLIENT_ID: (TCP) 0x8
+	 MORE_FAULTS: 1
+	 WALKER_ERROR: 0
+	 PERMISSION_FAULTS: 3
+	 MAPPING_ERROR: 0
+	 RW: 0
+ds4: [VK WARN] vkQueueSubmit() failed (VK_ERROR_DEVICE_LOST)
+ds4: Vulkan vkQueueSubmit failed: device lost
+ds4: gpu layer 18 attention compressor prefill failed
+ds4: gpu layer 18 attention batch encode failed
+ds4: gpu whole-prefill layer 18 encode failed
+ds4: Vulkan vkWaitSemaphores failed: device lost
+ds4: TP gate exchange failed (layer 0 gate 1 seq 1)
+ds4: Metal synchronize after whole-prefill graph failure also failed
+ds4: prompt processing failed: tp: worker prefill sync failed (session 1, status 1)
+ds4: Vulkan vkWaitSemaphores failed: device lost
+ds4: Vulkan vkWaitSemaphores failed: device lost

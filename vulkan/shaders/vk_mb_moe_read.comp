@@ -1,0 +1,71 @@
+// vk_mb_moe_read.comp — microbench probe (M29): pure weight-read bandwidth
+// over the EXACT access pattern of the MoE M=1 decode pair (grid
+// (row_groups, 1, n_expert), same expert resolution, same gate/up rows),
+// with no dequantization/dot at all.  If this probe reaches the streaming
+// roofline (~109 GB/s) the decode ALU is the limiter; if it stalls around
+// the pair's effective rate (~60-76 GB/s) the scattered expert access
+// pattern itself is the ceiling.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_NV_explicit_typecast : require
+
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) readonly buffer RefI32 { int v[]; };
+layout(buffer_reference, std430) buffer RefU32W { uint v[]; };
+
+layout(push_constant, std430) uniform PC {
+    uint64_t gate_base;
+    uint64_t up_base;
+    RefI32 selected;
+    RefU32W dst;      // one checksum per workgroup
+    uint nb01;        // gate row bytes
+    uint nb02;        // expert stride bytes
+    uint ne02;        // n_total_expert
+    int tp_base;
+    int tp_count;
+} pc;
+
+#define NR0 4u
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint slot = gl_WorkGroupID.z;
+    const uint r0 = gl_WorkGroupID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sg = gl_SubgroupID;
+    const uint first_row = (r0 * 2u + sg) * NR0;
+
+    const int exp_id = pc.selected.v[slot];
+    if (exp_id < 0 || uint(exp_id) >= pc.ne02) return;
+    uint expo = uint(exp_id);
+    if (pc.tp_count > 0) {
+        if (expo < uint(pc.tp_base) ||
+            expo >= uint(pc.tp_base + pc.tp_count)) return;
+        expo -= uint(pc.tp_base);
+    }
+
+    const uint64_t eoff = uint64_t(expo) * pc.nb02;
+    const uint64_t goff = pc.gate_base + eoff +
+                          (uint64_t)first_row * pc.nb01;
+    const uint64_t uoff = pc.up_base + eoff +
+                          (uint64_t)first_row * pc.nb01;
+
+    const uint n32 = pc.nb01 / 4u;   /* u32 per row */
+    uint acc = 0u;
+    for (uint row = 0u; row < NR0; ++row) {
+        const uint64_t gb = goff + uint64_t(row) * pc.nb01;
+        const uint64_t ub = uoff + uint64_t(row) * pc.nb01;
+        RefU32 gr = RefU32(gb);
+        RefU32 ur = RefU32(ub);
+        for (uint i = lane; i < n32; i += 32u) {
+            acc ^= gr.v[i];
+            acc ^= ur.v[i];
+        }
+    }
+    if (lane == 0u)
+        pc.dst.v[(r0 * 2u + sg) + gl_WorkGroupID.z * 1024u] = acc;
+}

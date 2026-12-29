@@ -1,0 +1,33 @@
+// vk_router_softplus_sqrt.comp — fused softplus+sqrt router transform,
+// mirror of Metal kernel_dsv4_softplus_sqrt_f32_4 (float4 per thread):
+//   dst[i] = sqrt(softplus(src[i])), softplus(x) = x>20 ? x : log(1+exp(x))
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 src;   // f32 [n]
+    RefF32W dst;  // f32 [n]
+    uint n;       // multiple of 4
+    uint pad0, pad1, pad2;
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    const uint n4 = pc.n >> 2u;
+    if (gid >= n4) return;
+
+    const uint b = 4u * gid;
+    const vec4 x = vec4(pc.src.v[b + 0u], pc.src.v[b + 1u],
+                        pc.src.v[b + 2u], pc.src.v[b + 3u]);
+    const vec4 sp = mix(log(vec4(1.0f) + exp(x)), x,
+                        greaterThan(x, vec4(20.0f)));
+    const vec4 y = sqrt(sp);
+    pc.dst.v[b + 0u] = y.x; pc.dst.v[b + 1u] = y.y;
+    pc.dst.v[b + 2u] = y.z; pc.dst.v[b + 3u] = y.w;
+}

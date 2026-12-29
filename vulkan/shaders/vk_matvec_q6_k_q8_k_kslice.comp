@@ -1,0 +1,90 @@
+// vk_matvec_q6_k_q8_k_kslice.comp — Q6_K weights x Q8_K activations over a
+// k-window of each weight row (TP-EP dense split, GDN ssm_out).
+//
+// Arithmetic/layout mirror of vk_matvec_q6_k_q8_k.comp (same lane-to-index
+// mapping, same ql/qh/scales/d decode, same subgroupAdd) with the block loop
+// bounded to the owned complete 256-value super-blocks.  The activation is
+// the full Q8_K row of the input (identical quantization on both ranks);
+// block k of the window is read from the same row index.  Partial sums from
+// both ranks SUM to the full projection (only fp re-association differs).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+struct block_q6_k {
+    uint8_t ql[128];
+    uint8_t qh[64];
+    int8_t scales[16];
+    uint16_t d;
+};
+
+struct block_q8_k {
+    float d;
+    int8_t qs[256];
+    int16_t bsums[16];
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ6K {
+    block_q6_k blocks[];
+};
+layout(buffer_reference, std430) readonly buffer RefQ8K {
+    block_q8_k blocks[];
+};
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefQ6K w;              // weight base (row 0; k_off via k_off_blocks)
+    RefQ8K x;              // full Q8_K activation rows
+    RefF32Out dst;         // out base
+    uint ne00;             // k_cnt (loop bound, multiple of 256)
+    uint ne01;             // out_dim (rows)
+    uint n_tok;            // tokens in x / out
+    uint nb_full;          // 256-blocks per FULL row (full_in_dim/256)
+    uint k_off_blocks;     // k_off / 256
+    uint pad;              // nonzero push-constant tail (safety checker)
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+float f16_bits(uint16_t bits) { return unpackFloat2x16(uint(bits)).x; }
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row = gl_WorkGroupID.x;
+    const uint tok = gl_WorkGroupID.y;
+    if (row >= pc.ne01 || tok >= pc.n_tok) return;
+
+    const uint blocks = pc.ne00 / 256u;
+    const uint row_block = row * pc.nb_full + pc.k_off_blocks;
+    const uint x_block = tok * pc.nb_full + pc.k_off_blocks;
+    float sumf = 0.0f;
+    for (uint block = 0u; block < blocks; block++) {
+        const block_q6_k wb = pc.w.blocks[row_block + block];
+        const block_q8_k xb = pc.x.blocks[x_block + block];
+        const float d = f16_bits(wb.d) * xb.d;
+        for (uint index = lane; index < 256u; index += 32u) {
+            const uint half_block = index / 128u;
+            const uint within = index & 127u;
+            const uint quarter = within / 32u;
+            const uint pos = within & 31u;
+            const uint ql_base = half_block * 64u + (quarter & 1u) * 32u;
+            const uint ql_byte = uint(wb.ql[ql_base + pos]);
+            const uint low = quarter < 2u ? ql_byte & 15u : ql_byte >> 4u;
+            const uint high =
+                (uint(wb.qh[half_block * 32u + pos]) >> (quarter * 2u)) & 3u;
+            const int q = int(low | (high << 4u)) - 32;
+            sumf += d * float(int(wb.scales[index / 16u]) * q) *
+                    float(xb.qs[index]);
+        }
+    }
+    const float total = subgroupAdd(sumf);
+    if (lane == 0u) pc.dst.data[tok * pc.ne01 + row] = total;
+}

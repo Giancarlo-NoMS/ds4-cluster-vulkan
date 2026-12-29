@@ -1,0 +1,112 @@
+// vk_matvec_q8_0_tm2.comp — dedicated two-token Q8_0 x F32 kernel for the
+// HC mixer down/up projections of the exact verify band.
+//
+// The geometry is the production decode kernel (vk_matvec_q8_0.comp,
+// LOAD_MODE=0): one wave (32 lanes) per output row, lane/4 = block group,
+// lane%4 = 8-value slice, 8 blocks per iteration and a single subgroupAdd.
+// The per-token weight dequantization, sumq order and reduction tree are
+// copied verbatim so each token column must remain bit-identical to the
+// M=1 path; the only new property is that one Q8_0 weight load per lane is
+// reused for two token columns, halving the weight traffic of two
+// independent GEMVs while keeping their arithmetic independent.
+//
+// Selected only by the explicit HC entry (ds4_gpu_matmul_q8_0_tm2_tensor)
+// at n_tok == 2; M=1 decode and n_tok >= 32 keep their existing kernels.
+// LOAD_MODE=1 (uvec4 row windows) is intentionally not implemented: the
+// explicit entry falls back to the production kernel when that mode is
+// requested.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+struct block_q8_0 {
+    uint16_t d;      // f16 scale bits (2 bytes)
+    int8_t   qs[32]; // 32 int8 weights
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ8Blocks {
+    block_q8_0 blocks[];
+};
+
+layout(buffer_reference, std430) readonly buffer RefF32v4 {
+    vec4 data[];
+};
+
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefQ8Blocks w;   // 8 bytes (VkDeviceAddress)
+    uint64_t w_raw;  // raw address of w (unused here; ABI compatibility)
+    RefF32v4    x;   // 8 bytes
+    RefF32Out   dst; // 8 bytes
+    uint ne00;       // in_dim (multiple of 32)
+    uint ne01;       // out_dim
+    uint n_tok;      // batch (2)
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint ix = lane / 4u;   // 0..7 block groups
+    const uint il = lane % 4u;   // 0..3 lanes within a group
+    const uint row = gl_WorkGroupID.x;
+    const uint tok0 = gl_WorkGroupID.y * 2u;
+    const bool row_valid = row < pc.ne01;
+    const bool tok0_valid = tok0 < pc.n_tok;
+    const bool tok1_valid = tok0 + 1u < pc.n_tok;
+    if (!row_valid)
+        return;
+
+    const uint nb = pc.ne00 / 32u;
+    const uint row_blocks = row * nb;   // block index base of this row
+    const uint qb = ix;                 // first block of this lane's group
+    float sumf[2];
+    sumf[0] = 0.0f;
+    sumf[1] = 0.0f;
+
+    for (uint ib = qb; ib < nb; ib += 8u) {
+        /* One weight load per lane per block, reused by both token
+         * columns.  Same byte mapping as the M=1 kernel: qs[il*8 .. +7]
+         * plus the f16 scale. */
+        const int8_t qs0 = pc.w.blocks[row_blocks + ib].qs[il * 8u + 0u];
+        const int8_t qs1 = pc.w.blocks[row_blocks + ib].qs[il * 8u + 1u];
+        const int8_t qs2 = pc.w.blocks[row_blocks + ib].qs[il * 8u + 2u];
+        const int8_t qs3 = pc.w.blocks[row_blocks + ib].qs[il * 8u + 3u];
+        const int8_t qs4 = pc.w.blocks[row_blocks + ib].qs[il * 8u + 4u];
+        const int8_t qs5 = pc.w.blocks[row_blocks + ib].qs[il * 8u + 5u];
+        const int8_t qs6 = pc.w.blocks[row_blocks + ib].qs[il * 8u + 6u];
+        const int8_t qs7 = pc.w.blocks[row_blocks + ib].qs[il * 8u + 7u];
+        const int q0 = int(qs0), q1 = int(qs1), q2 = int(qs2), q3 = int(qs3);
+        const int q4 = int(qs4), q5 = int(qs5), q6 = int(qs6), q7 = int(qs7);
+        const float d = unpackFloat2x16(
+            uint(pc.w.blocks[row_blocks + ib].d)).x;
+
+        [[unroll]] for (uint t = 0u; t < 2u; t++) {
+            if (t == 0u ? !tok0_valid : !tok1_valid) continue;
+            const uint e0 = (tok0 + t) * pc.ne00 + ib * 32u + il * 8u;
+            const vec4 yl0 = pc.x.data[e0 / 4u];      // 128-bit loads
+            const vec4 yl1 = pc.x.data[e0 / 4u + 1u];
+            const float sumq = float(q0) * yl0.x + float(q1) * yl0.y +
+                               float(q2) * yl0.z + float(q3) * yl0.w +
+                               float(q4) * yl1.x + float(q5) * yl1.y +
+                               float(q6) * yl1.z + float(q7) * yl1.w;
+            sumf[t] += sumq * d;
+        }
+    }
+
+    [[unroll]] for (uint t = 0u; t < 2u; t++) {
+        const float tot = subgroupAdd(sumf[t]);
+        if (lane == 0u && (tok0 + t) < pc.n_tok)
+            pc.dst.data[(tok0 + t) * pc.ne01 + row] = tot;
+    }
+}

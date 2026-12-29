@@ -1,0 +1,4 @@
+name: NIR Shader(s)
+description: The optimized NIR shader(s)
+isText: 1
+dataSize: 279819

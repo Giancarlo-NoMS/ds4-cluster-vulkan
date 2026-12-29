@@ -1,0 +1,94 @@
+// vk_qwen_router_select.comp — Qwen4Exp router top-k and stable softmax.
+//
+// Qwen's router selects directly from its F32 logits and normalizes the
+// selected logits with a stable softmax.  This is intentionally separate from
+// the legacy DS4 router shader, whose softplus/sqrt transform belongs to a
+// different model family.  One 512-thread workgroup handles one token; the
+// serial selection loop is a correctness-first bridge for the first Qwen
+// device-resident MoE gate and is bounded by the real 512-expert contract.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefU32W { uint v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 logits;       // f32 [n_tokens][n_experts]
+    RefU32W selected;    // u32 [n_tokens][top_k]
+    RefF32W weights;     // f32 [n_tokens][top_k]
+    uint n_experts;
+    uint top_k;
+    uint n_tokens;
+    uint pad;
+    uint expert_base;    // TP-EP ownership: 0/count==0 keeps global ids
+    uint expert_count;   // local expert count; sentinel for remote slots
+} pc;
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+shared float scores[512];
+
+/* TP-EP ownership remap: if expert_count is zero the selection keeps the
+ * global ids (single-node contract).  Otherwise the selected tensor carries
+ * local ids and remote experts are replaced by the sentinel `expert_count`
+ * with zero weight, so the selected chain can index the compact local BDA
+ * table without touching a remote expert. */
+uint qwen_local_expert(uint g) {
+    if (pc.expert_count == 0u) return g;
+    if (g >= pc.expert_base && g < pc.expert_base + pc.expert_count)
+        return g - pc.expert_base;
+    return pc.expert_count;
+}
+
+bool qwen_expert_is_local(uint g) {
+    return pc.expert_count == 0u ||
+        (g >= pc.expert_base && g < pc.expert_base + pc.expert_count);
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint token = gl_WorkGroupID.x;
+    if (token >= pc.n_tokens) return;
+
+    scores[lane] = lane < pc.n_experts
+        ? pc.logits.v[token * pc.n_experts + lane] : -3.402823466e+38f;
+    barrier();
+
+    if (lane == 0u) {
+        uint chosen[16];
+        float chosen_score[16];
+
+        for (uint slot = 0u; slot < pc.top_k; slot++) {
+            uint best = 0u;
+            float best_score = -3.402823466e+38f;
+            for (uint expert = 0u; expert < pc.n_experts; expert++) {
+                bool already = false;
+                for (uint prior = 0u; prior < slot; prior++)
+                    already = already || chosen[prior] == expert;
+                if (already) continue;
+                const float score = scores[expert];
+                if (score > best_score ||
+                    (score == best_score && expert < best)) {
+                    best = expert;
+                    best_score = score;
+                }
+            }
+            chosen[slot] = best;
+            chosen_score[slot] = best_score;
+            pc.selected.v[token * pc.top_k + slot] = qwen_local_expert(best);
+        }
+
+        float max_score = chosen_score[0];
+        for (uint slot = 1u; slot < pc.top_k; slot++)
+            max_score = max(max_score, chosen_score[slot]);
+        float sum = 0.0f;
+        for (uint slot = 0u; slot < pc.top_k; slot++)
+            sum += exp(chosen_score[slot] - max_score);
+        for (uint slot = 0u; slot < pc.top_k; slot++)
+            pc.weights.v[token * pc.top_k + slot] =
+                qwen_expert_is_local(chosen[slot])
+                    ? exp(chosen_score[slot] - max_score) / sum : 0.0f;
+    }
+}

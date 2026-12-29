@@ -1,0 +1,109 @@
+// vk_mb_d3_int8.comp — D3 (AUDIT-2026-10-10 §6) raw probe: the same
+// 16(out rows) x 16(entries) integer dot over K, computed once with
+// cooperative-matrix UINT8 x SINT8 -> SINT32 and once with the DP4
+// integer-dot path (dotPacked4x8EXT), so the island can compare the raw
+// math of the two contracts before building the per-group32 epilogue.
+//
+// A = Q4 nibbles as u8 [out][K], B = Q8_K values as s8 [16][K].
+// C = int32 [out][16].  Grid: (ceil(out/16), 1).  One wave per WG.
+//
+// MODE spec: 0 = WMMA int8, 1 = DP4.
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(buffer_reference, std430) readonly buffer RefU8 { uint8_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefI8 { int8_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) buffer RefI32W { int v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefU8   a;      // [out][K] u8
+    RefI8   b;      // [16][K] s8
+    RefI32W c;      // [out][16] int32
+    uint out_dim;
+    uint in_dim;
+    uint pad0, pad1;
+} pc;
+
+layout(constant_id = 0) const uint MODE = 0u;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+shared uint8_t a_tile[16u * 16u];
+shared int8_t  b_tile[16u * 16u];
+shared int     c_tile[16u * 16u];
+
+coopmat<uint8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> cmA;
+coopmat<int8_t,  gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> cmB;
+coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cmC;
+
+void main() {
+    const uint m0 = gl_WorkGroupID.x * 16u;
+    const uint lane = gl_LocalInvocationID.x;
+    if (m0 >= pc.out_dim) return;
+    if (MODE == 0u) {
+        cmC = coopmat<int32_t, gl_ScopeSubgroup, 16, 16,
+                      gl_MatrixUseAccumulator>(0);
+        for (uint k0 = 0u; k0 < pc.in_dim; k0 += 16u) {
+            for (uint i = lane; i < 16u * 16u; i += 32u) {
+                const uint r = i >> 4u;
+                const uint c = i & 15u;
+                a_tile[i] = (m0 + r < pc.out_dim)
+                    ? pc.a.v[(m0 + r) * pc.in_dim + k0 + c] : uint8_t(0u);
+                b_tile[i] = pc.b.v[c * pc.in_dim + k0 + r];
+            }
+            memoryBarrierShared();
+            barrier();
+            coopMatLoad(cmA, a_tile, 0u, 16u,
+                        gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(cmB, b_tile, 0u, 16u,
+                        gl_CooperativeMatrixLayoutRowMajor);
+            cmC = coopMatMulAdd(cmA, cmB, cmC);
+            memoryBarrierShared();
+            barrier();
+        }
+        coopMatStore(cmC, c_tile, 0u, 16u,
+                     gl_CooperativeMatrixLayoutRowMajor);
+        memoryBarrierShared();
+        barrier();
+        for (uint i = lane; i < 16u * 16u; i += 32u) {
+            const uint r = i >> 4u;
+            const uint c = i & 15u;
+            if (m0 + r < pc.out_dim)
+                pc.c.v[(m0 + r) * 16u + c] = c_tile[i];
+        }
+    } else {
+        /* DP4: lane owns one of the 16 entry columns and 8 of the 16 rows
+         * (lane>>4 selects the row half), so each A word feeds 8 outputs
+         * and each B word is shared by the 16 lanes of the same row half
+         * through L1 — a register-reuse mapping, not the naive
+         * one-load-per-dot4 loop. */
+        RefU32 au = RefU32(uint64_t(pc.a));
+        RefU32 bu = RefU32(uint64_t(pc.b));
+        const uint c = lane & 15u;
+        const uint r0 = (lane >> 4u) * 8u;
+        int acc[8];
+        for (uint j = 0u; j < 8u; j++) acc[j] = 0;
+        for (uint k0 = 0u; k0 < pc.in_dim; k0 += 4u) {
+            const int q8 = int(bu.v[(c * pc.in_dim + k0) >> 2u]);
+            for (uint j = 0u; j < 8u; j++) {
+                const uint r = r0 + j;
+                if (m0 + r >= pc.out_dim) continue;
+                const int q4 = int(au.v[((m0 + r) * pc.in_dim + k0) >> 2u]);
+                acc[j] += dotPacked4x8EXT(q4, q8);
+            }
+        }
+        for (uint j = 0u; j < 8u; j++) {
+            const uint r = r0 + j;
+            if (m0 + r < pc.out_dim)
+                pc.c.v[(m0 + r) * 16u + c] = acc[j];
+        }
+    }
+}

@@ -1,0 +1,65 @@
+// vk_store_raw_kv.comp — raw SWA ring store, mirror of the Metal
+// f16-round copy + set_rows used by ds4_gpu_store_raw_kv_tensor: the KV
+// row is f16-rounded (RNE, like the FlashAttention half view) and written
+// into raw_cache[(pos0+t) % raw_cap][d].
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 kv;        /* f32 [n_tokens][head_dim] */
+    RefF32W raw_cache; /* f32 [raw_cap][head_dim] */
+    uint raw_cap;
+    uint pos0;
+    uint n_tokens;
+    uint head_dim;
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+/* f32 -> f16 rounding -> f32 (RNE; RADV packHalf2x16 is RTZ, see plan.md). */
+float f16r(float x) {
+    uint bits = floatBitsToUint(x);
+    const uint sign = (bits >> 16) & 0x8000u;
+    const int e = int((bits >> 23) & 0xffu) - 127 + 15;
+    const uint m = bits & 0x7fffffu;
+    uint h;
+    if (((bits >> 23) & 0xffu) == 0xffu) {
+        h = sign | 0x7c00u | (m != 0u ? 0x200u : 0u);
+    } else if (e >= 0x1f) {
+        h = sign | 0x7c00u;
+    } else if (e <= 0) {
+        const uint sm = m | 0x800000u;
+        const int shift = 14 - e;
+        if (shift >= 25) {
+            h = sign;
+        } else {
+            uint r = sm >> shift;
+            const uint rem = sm & ((1u << shift) - 1u);
+            const uint hbit = 1u << (shift - 1);
+            if (rem > hbit || (rem == hbit && (r & 1u) != 0u)) r++;
+            h = sign | r;
+        }
+    } else {
+        h = (uint(e) << 10) | (m >> 13);
+        const uint rem = m & 0x1fffu;
+        if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) h++;
+        h = sign | h;
+    }
+    return unpackHalf2x16(h).x;
+}
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    const uint n = pc.n_tokens * pc.head_dim;
+    if (gid >= n) return;
+    const uint d = gid % pc.head_dim;
+    const uint t = gid / pc.head_dim;
+    const uint ring_row = (pc.pos0 + t) % pc.raw_cap;
+    pc.raw_cache.v[ring_row * pc.head_dim + d] = f16r(pc.kv.v[t * pc.head_dim + d]);
+}

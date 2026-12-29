@@ -1,0 +1,199 @@
+// vk_mb_d3_down.comp — D3 (AUDIT-2026-10-10 §6) island: Q4_K x Q8_K down
+// projection for a 16(rows) x 16(entries) tile with INT8 cooperative-matrix
+// (UINT8 x SINT8 -> SINT32) and the canonical per-32-group scale/min
+// epilogue, against the same tile computed with the DP4 integer-dot path
+// (same decode, same epilogue, only the dot engine changes).
+//
+// Math per 256-block (mirrors ds4_vec_dot_q4_K_q8_K):
+//   isum  = sum_g sc[g] * dot32(q4[g], q8[g])
+//   summs = sum_g min[g] * (bsums[2g] + bsums[2g+1])
+//   acc  += (xd*wd)*isum - (xd*wmin)*summs
+// The 32-group dot is two WMMA K16 steps (or 8 dotPacked4x8 per lane); the
+// per-group scale is applied in INT32 before the per-block float combine,
+// exactly like the production shader's integer-scale-once contract.
+//
+// Grid: (ceil(out_dim/16), 1).  MODE spec: 0 = WMMA, 1 = DP4.
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_NV_explicit_typecast : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) readonly buffer RefU8 { uint8_t v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    uint64_t w;        // Q4_K weights [out][in], rows of (in/256)*144 B
+    uint64_t xq;       // Q8_K activations [16][in], rows of (in/256)*292 B
+    uint64_t dst;      // f32 [16][out_dim]
+    uint out_dim;
+    uint in_dim;
+    uint mode;
+    uint pad;
+} pc;
+
+#define Q8K_BLOCK 292u
+#define Q4K_BLOCK 144u
+
+layout(constant_id = 0) const uint MODE = 0u;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+shared uint8_t a_tile[16u * 32u];    // q4 nibbles as u8 [row][K32]
+shared int8_t  b_tile[16u * 32u];    // q8 values      [entry][K32]
+shared int16_t bs_tile[16u * 16u];   // bsums          [entry][16]
+shared int     c_tile[16u * 16u];    // int32 fragment dump
+
+coopmat<uint8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> cmA;
+coopmat<int8_t,  gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> cmB;
+coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cmC;
+
+void q4ksm_words(uint g, uint w0, uint w1, uint w2, out uint sc, out uint m) {
+    const uint sh = 8u * (g & 3u);
+    if (g < 4u) {
+        sc = (w0 >> sh) & 63u;
+        m  = (w1 >> sh) & 63u;
+    } else {
+        sc = ((w2 >> sh) & 0xFu) | (((w0 >> sh) & 0xC0u) >> 2u);
+        m  = (((w2 >> sh) & 0xF0u) >> 4u) | (((w1 >> sh) & 0xC0u) >> 2u);
+    }
+}
+
+void main() {
+    const uint m0 = gl_WorkGroupID.x * 16u;
+    if (m0 >= pc.out_dim) return;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row = lane >> 1u;          /* lane owns one output row */
+    const uint cb = (lane & 1u) * 8u;     /* and 8 entry columns */
+    const uint nb = pc.in_dim / 256u;
+    RefU8 wq = RefU8(pc.w);
+    RefU8 xq = RefU8(pc.xq);
+    RefF32W o = RefF32W(pc.dst);
+
+    float acc[8];
+    int isum[8], summs[8];
+    for (uint j = 0u; j < 8u; j++) { acc[j] = 0.0f; isum[j] = 0; summs[j] = 0; }
+
+    for (uint ib = 0u; ib < nb; ib++) {
+        const uint64_t wrow = (uint64_t)(m0 + row) * nb * Q4K_BLOCK +
+                              (uint64_t)ib * Q4K_BLOCK;
+        uint sc_row[8], mn_row[8];
+        {
+            const uint s0 = RefU32(pc.w + wrow + 4u).v[0];
+            const uint s1 = RefU32(pc.w + wrow + 8u).v[0];
+            const uint s2 = RefU32(pc.w + wrow + 12u).v[0];
+            for (uint g = 0u; g < 8u; g++)
+                q4ksm_words(g, s0, s1, s2, sc_row[g], mn_row[g]);
+        }
+        /* stage the 16 entries' bsums (16 int16 each) into LDS */
+        for (uint i = lane; i < 16u * 8u; i += 32u) {
+            const uint e = i / 8u;
+            const uint w2 = i - e * 8u;
+            const uint64_t bblk = (uint64_t)e * nb * Q8K_BLOCK +
+                                  (uint64_t)ib * Q8K_BLOCK;
+            const uint bsw = RefU32(pc.xq + bblk + 260u + w2 * 4u).v[0];
+            bs_tile[e * 16u + w2 * 2u] =
+                int16_t(uint16_t(bsw & 0xffffu));
+            bs_tile[e * 16u + w2 * 2u + 1u] =
+                int16_t(uint16_t(bsw >> 16u));
+        }
+        memoryBarrierShared();
+        barrier();
+
+        for (uint g = 0u; g < 8u; g++) {
+            const uint byte_off = (g >> 1u) * 32u;
+            const uint shift = (g & 1u) * 4u;
+            /* A: 16 rows x 32 q4 -> u8; 128 words / 32 lanes = 4 each */
+            for (uint i = lane; i < 16u * 8u; i += 32u) {
+                const uint r = i / 8u;
+                const uint cc = i - r * 8u;
+                const uint64_t rbase = (uint64_t)(m0 + r) * nb * Q4K_BLOCK +
+                                       (uint64_t)ib * Q4K_BLOCK;
+                const uint wd = RefU32(pc.w + rbase + 16u + byte_off +
+                                       cc * 4u).v[0];
+                for (uint j = 0u; j < 4u; j++)
+                    a_tile[r * 32u + cc * 4u + j] =
+                        uint8_t((wd >> (shift + j * 8u)) & 0x0Fu);
+            }
+            /* B: 16 entries x 32 q8 -> s8 */
+            for (uint i = lane; i < 16u * 8u; i += 32u) {
+                const uint e = i / 8u;
+                const uint cc = i - e * 8u;
+                const uint64_t bblk = (uint64_t)e * nb * Q8K_BLOCK +
+                                      (uint64_t)ib * Q8K_BLOCK;
+                const uint wd = RefU32(pc.xq + bblk + 4u +
+                                       g * 32u + cc * 4u).v[0];
+                for (uint j = 0u; j < 4u; j++)
+                    b_tile[e * 32u + cc * 4u + j] =
+                        int8_t(uint8_t(wd >> (j * 8u)));
+            }
+            memoryBarrierShared();
+            barrier();
+            if (MODE == 0u) {
+                cmC = coopmat<int32_t, gl_ScopeSubgroup, 16, 16,
+                              gl_MatrixUseAccumulator>(0);
+                for (uint s = 0u; s < 2u; s++) {
+                    coopMatLoad(cmA, a_tile, s * 16u, 32u,
+                                gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(cmB, b_tile, s * 16u, 32u,
+                                gl_CooperativeMatrixLayoutColumnMajor);
+                    cmC = coopMatMulAdd(cmA, cmB, cmC);
+                }
+                coopMatStore(cmC, c_tile, 0u, 16u,
+                             gl_CooperativeMatrixLayoutRowMajor);
+                memoryBarrierShared();
+                barrier();
+                for (uint j = 0u; j < 8u; j++)
+                    isum[j] += int(sc_row[g]) * c_tile[row * 16u + cb + j];
+            } else {
+                for (uint j = 0u; j < 8u; j++) {
+                    const uint e = cb + j;
+                    int dsum = 0;
+                    for (uint k = 0u; k < 32u; k += 4u) {
+                        const uint av = uint(a_tile[row * 32u + k + 0u]) |
+                                        (uint(a_tile[row * 32u + k + 1u]) << 8u) |
+                                        (uint(a_tile[row * 32u + k + 2u]) << 16u) |
+                                        (uint(a_tile[row * 32u + k + 3u]) << 24u);
+                        const uint bv = uint(uint8_t(b_tile[e * 32u + k + 0u])) |
+                                        (uint(uint8_t(b_tile[e * 32u + k + 1u])) << 8u) |
+                                        (uint(uint8_t(b_tile[e * 32u + k + 2u])) << 16u) |
+                                        (uint(uint8_t(b_tile[e * 32u + k + 3u])) << 24u);
+                        dsum += dotPacked4x8EXT(int(av), int(bv));
+                    }
+                    isum[j] += int(sc_row[g]) * dsum;
+                }
+            }
+            for (uint j = 0u; j < 8u; j++)
+                summs[j] += int(mn_row[g]) *
+                            (int(bs_tile[(cb + j) * 16u + 2u * g]) +
+                             int(bs_tile[(cb + j) * 16u + 2u * g + 1u]));
+            memoryBarrierShared();
+            barrier();
+        }
+
+        for (uint j = 0u; j < 8u; j++) {
+            const uint e = cb + j;
+            const uint64_t bblk = (uint64_t)e * nb * Q8K_BLOCK +
+                                  (uint64_t)ib * Q8K_BLOCK;
+            const float xd = uintBitsToFloat(RefU32(pc.xq + bblk).v[0]);
+            const uint dhw = RefU32(pc.w + wrow).v[0];
+            const float wd = float(unpackFloat2x16(dhw).x);
+            const float wmin = float(unpackFloat2x16(dhw).y);
+            acc[j] += (xd * wd) * float(isum[j]) -
+                      (xd * wmin) * float(summs[j]);
+            isum[j] = 0;
+            summs[j] = 0;
+        }
+    }
+
+    for (uint j = 0u; j < 8u; j++)
+        o.v[(cb + j) * pc.out_dim + m0 + row] = acc[j];
+}

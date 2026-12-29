@@ -1,0 +1,51 @@
+// vk_comp_pool_wide.comp — compressor softmax pool for wide ratios
+// (state_rows > 8: ratio-128 layers), mirror of the Metal
+// kernel_dsv4_softmax_pool path used by ds4_gpu_encode_compressor_pool
+// when ratio != 4: softmax over `n_rows` state rows with max subtraction,
+// out[d] = sum_r kv[r,d] * exp(sc[r,d]-max) / sum_r exp(sc[r,d]-max),
+// 0 when the denominator is zero.
+//
+// One workgroup per compressed row; 256 threads, each owns one element d.
+// Two passes (max, then weighted sum) so no per-thread arrays are needed.
+// Same arithmetic as the wide path of vk_comp_prefill_pool.comp (the
+// batch prefill mirror), but reading the rolling STATE rows instead of
+// the projected kv/sc rows (the per-token update path stores into
+// state_kv/state_score first, with APE already applied).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 st_kv;   // f32 [n_rows][width]
+    RefF32 st_sc;   // f32 [n_rows][width]
+    RefF32W dst;    // f32 [head_dim]
+    uint head_dim;
+    uint n_rows;    // coff * ratio (128 for ratio-128 layers)
+    uint width;     // head_dim for ratio != 4 (single plane)
+    uint pad;
+} pc; /* 32 B */
+
+const float NEG_INF = -1.0e30f;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint d = gl_GlobalInvocationID.x;
+    if (d >= pc.head_dim || pc.n_rows == 0u) return;
+
+    float max_s = NEG_INF;
+    for (uint r = 0u; r < pc.n_rows; r++) {
+        max_s = max(max_s, pc.st_sc.v[r * pc.width + d]);
+    }
+    float den = 0.0f, acc = 0.0f;
+    for (uint r = 0u; r < pc.n_rows; r++) {
+        const float w = exp(pc.st_sc.v[r * pc.width + d] - max_s);
+        den += w;
+        acc += pc.st_kv.v[r * pc.width + d] * w;
+    }
+    pc.dst.v[d] = den != 0.0f ? acc / den : 0.0f;
+}

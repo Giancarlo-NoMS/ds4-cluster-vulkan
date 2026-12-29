@@ -1,0 +1,36 @@
+// vk_touch.comp — GPU-side page touch (Phase 6, audit 2026-08-15 §4).
+// Reads one 32-bit word per 4 KiB page of a device range so the
+// GPUVM/GTT page-installation cost ("first-touch", measured 40-58 s on
+// the pair when a layer's freshly reached arena pages fault in a burst
+// inside a gate arrival window) lands at load time instead — outside any
+// timeout, in parallel with the rest of the load.
+//
+// One workgroup (256 lanes) per 4 KiB page; the subgroup sum keeps every
+// lane's load alive, and one dummy store per page pins the result (the
+// load must not be DCE'd). The dummy buffer is a tiny scratch span; the
+// model range is only ever READ.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(buffer_reference, std430) readonly buffer RefU32 { uint data[]; };
+layout(buffer_reference, std430) buffer RefU32W { uint data[]; };
+layout(push_constant, std430) uniform PC {
+    RefU32 m; RefU32W dummy; uint64_t size;
+} pc;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    const uint64_t page = uint64_t(gl_WorkGroupID.x) +
+                          uint64_t(gl_WorkGroupID.y) * 65535u;
+    const uint64_t off = page * 4096u;          /* page base */
+    if (off >= pc.size) return;
+    /* lane l reads word (page*1024 + l): 256 words = 1 KiB per page —
+     * one 4 B touch per lane installs the page's PTE regardless of
+     * granularity; the sum keeps all 256 loads in the ISA. The buffer-
+     * reference index must be 32-bit; each call covers one arena chunk
+     * (<= 4 GiB = 2^30 words), so the truncation is exact. */
+    const uint v = pc.m.data[uint(off >> 2) + gl_LocalInvocationID.x];
+    const uint s = subgroupAdd(v);
+    if (gl_LocalInvocationID.x == 0u)
+        pc.dummy.data[uint(page & 1023u)] = s;
+}

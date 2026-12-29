@@ -1,0 +1,122 @@
+// vk_matvec_f16_tiled.comp — OT-5.3-style multi-token f16 matvec (fix I3).
+//
+// Mirror of vk_matvec_f16.comp math with the SAME per-lane assignment and
+// accumulation order -> bit-exact by construction.
+//
+// Baseline (n_tok > 1): grid (out_dim, n_tok, 1), one wave per (row, token)
+// -> every f16 weight row re-read from DRAM once per token (the I3 item:
+// 13% solo, 20-27% no par, replicado entre ranks).
+//
+// Tiled v2: grid (ceil(out_dim/2), ceil(n_tok/32), 1), one wave per
+// (2 rows, 32-token tile). Each lane keeps the 4 f16 halfs of its 128-elem
+// K group for BOTH rows in registers and reuses them for all 32 tokens ->
+// weight DRAM traffic /32 (per row) and /2 vs the baseline per-row reload.
+// The shared x vec4 is loaded per (token, group) and reused by the two
+// rows -> x traffic halves vs the per-row baseline reload.
+//
+// Per (row, token) the accumulation is IDENTICAL to the baseline: the same
+// 128-elem groups in the same order (-> same 4-half dot), then the same
+// scalar tail (in_dim % 128), into a per-token float, then the same single
+// subgroupAdd tree. The token loop and the second row are independent
+// outer dimensions -> bit-exact by construction, like the OT-5.3 Q8_0 tile.
+//
+// Local size 32 (one wave). Requires n_tok >= 32 and out_dim >= 2 (host
+// guard); the tail tile (tokens beyond n_tok) is masked, as is the odd
+// row. 64 accumulators (2 rows x 32 tokens) + x/w0/w1 vec4s + indices
+// ~= 90 VGPRs (same occupancy family as the Q8_0 tiled).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t data[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t data[]; };
+layout(buffer_reference, std430) readonly buffer RefF32 { vec4 data[]; };
+layout(buffer_reference, std430) buffer RefF32W { float data[]; };
+
+/* Same push layout as vk_matvec_f16.comp (48 B). */
+layout(push_constant, std430) uniform PC {
+    RefU64  w64;    // f16 weights, uint64 view (4 halfs per u64)
+    RefU16  w16;    // f16 weights, uint16 view (tail)
+    RefF32  x;      // f32 activations (n_tok x in_dim), vec4 view
+    RefF32W dst;    // f32 output (n_tok x out_dim)
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+vec4 f16x4_to_f32(uint64_t q) {
+    const uvec2 halves = unpackUint2x32(q);
+    return vec4(unpackFloat2x16(halves.x), unpackFloat2x16(halves.y));
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row0 = gl_WorkGroupID.x * 2u;
+    const uint row1 = row0 + 1u;
+    const uint tile = gl_WorkGroupID.y;
+    const uint t0 = tile * 32u;
+
+    if (row0 >= pc.out_dim) return;
+    const bool has_row1 = row1 < pc.out_dim;
+    const uint n_tok = min(pc.n_tok - t0, 32u);
+
+    const uint w0base = row0 * pc.in_dim;
+    const uint w1base = row1 * pc.in_dim;
+
+    /* 64 accumulators: 2 rows x 32 tokens. Same per-row accumulation order
+     * as the baseline: main 128-elem groups first, then the scalar tail. */
+    float acc[64];
+    for (uint t = 0u; t < 64u; t++) acc[t] = 0.0f;
+
+    /* main loop: 128 K elements per iteration, fully aligned */
+    const uint main_end = pc.in_dim & ~127u;
+    for (uint base = 0u; base < main_end; base += 128u) {
+        /* both rows' 4 f16 halfs of this group + the x vec4, loaded ONCE
+         * and reused for all 32 tokens (and both rows for x). */
+        const uint64_t w0q = pc.w64.data[(w0base + base) / 4u + lane];
+        const vec4 w0v = f16x4_to_f32(w0q);
+        const vec4 w1v = has_row1 ?
+            f16x4_to_f32(pc.w64.data[(w1base + base) / 4u + lane]) :
+            vec4(0.0f);
+        for (uint t = 0u; t < n_tok; t++) {
+            const uint e0 = (t0 + t) * pc.in_dim + base + lane * 4u;
+            const vec4 xv = pc.x.data[e0 / 4u];
+            acc[t] += dot(w0v, xv);
+            if (has_row1) acc[32u + t] += dot(w1v, xv);
+        }
+    }
+
+    /* tail: in_dim % 128, one element per lane per step (baseline mapping) */
+    if (pc.in_dim > main_end) {
+        for (uint t = 0u; t < n_tok; t++) {
+            const uint xrow = (t0 + t) * pc.in_dim;
+            for (uint e0 = main_end + lane; e0 < pc.in_dim; e0 += 32u) {
+                const float w0h = float(unpackFloat2x16(uint(pc.w16.data[w0base + e0])).x);
+                const float xv = pc.x.data[(xrow + e0) / 4u][e0 % 4u];
+                acc[t] += w0h * xv;
+                if (has_row1) {
+                    const float w1h = float(unpackFloat2x16(uint(pc.w16.data[w1base + e0])).x);
+                    acc[32u + t] += w1h * xv;
+                }
+            }
+        }
+    }
+
+    /* Per-token subgroupAdd (same tree as the baseline) + lane-0 store. */
+    for (uint t = 0u; t < n_tok; t++) {
+        const float s0 = subgroupAdd(acc[t]);
+        if (lane == 0u) pc.dst.data[(t0 + t) * pc.out_dim + row0] = s0;
+        if (has_row1) {
+            const float s1 = subgroupAdd(acc[32u + t]);
+            if (lane == 0u) pc.dst.data[(t0 + t) * pc.out_dim + row1] = s1;
+        }
+    }
+}

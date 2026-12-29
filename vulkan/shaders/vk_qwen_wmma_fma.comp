@@ -1,0 +1,76 @@
+// vk_qwen_wmma_fma.comp — safe FP16-input/FP32-accumulate tiled baseline
+// for the standalone Qwen prefill WMMA campaign.
+//
+// One Wave32 workgroup owns one 16x16 output tile.  The two input tiles are
+// staged in shared FP32 storage and every lane computes eight output
+// elements.  This is deliberately a plain FMA reference path: it has the
+// same padded M/N/K geometry as vk_qwen_wmma_coopmat.comp, but contains no
+// cooperative-matrix operation.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(buffer_reference, std430) readonly buffer RefF16 { float16_t v[]; };
+layout(buffer_reference, std430) writeonly buffer RefF32 { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF16 a;       // FP16 [Mp][Kp], row-major
+    RefF16 b;       // FP16 [Kp][Np], row-major
+    RefF32 c;       // FP32 [Mp][Np], row-major
+    uint m;         // logical rows
+    uint n;         // logical columns
+    uint k;         // logical reduction length
+    uint mp;        // padded rows, multiple of 16
+    uint np;        // padded columns, multiple of 16
+    uint kp;        // padded reduction length, multiple of 16
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+shared float tile_a[16][16];
+shared float tile_b[16][16];
+
+void main() {
+    const uint tile_col = gl_WorkGroupID.x;
+    const uint tile_row = gl_WorkGroupID.y;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row0 = tile_row * 16u;
+    const uint col0 = tile_col * 16u;
+
+    /* Eight output elements per lane cover the whole 16x16 tile. */
+    float acc[8];
+    for (uint j = 0u; j < 8u; j++) acc[j] = 0.0;
+
+    for (uint k0 = 0u; k0 < pc.kp; k0 += 16u) {
+        /* 32 lanes load the 256-element A and B tiles.  The host has already
+         * zero-filled the padded portions, so the loads need no divergent
+         * bounds checks. */
+        for (uint i = lane; i < 256u; i += 32u) {
+            const uint r = i / 16u;
+            const uint c = i & 15u;
+            tile_a[r][c] = float(pc.a.v[(row0 + r) * pc.kp + k0 + c]);
+            tile_b[r][c] = float(pc.b.v[(k0 + r) * pc.np + col0 + c]);
+        }
+        barrier();
+
+        for (uint j = 0u; j < 8u; j++) {
+            const uint e = lane * 8u + j;
+            const uint r = e / 16u;
+            const uint c = e & 15u;
+            for (uint kk = 0u; kk < 16u; kk++)
+                acc[j] += tile_a[r][kk] * tile_b[kk][c];
+        }
+        barrier();
+    }
+
+    for (uint j = 0u; j < 8u; j++) {
+        const uint e = lane * 8u + j;
+        const uint r = e / 16u;
+        const uint c = e & 15u;
+        if (row0 + r < pc.m && col0 + c < pc.n)
+            pc.c.v[(row0 + r) * pc.np + col0 + c] = acc[j];
+    }
+}

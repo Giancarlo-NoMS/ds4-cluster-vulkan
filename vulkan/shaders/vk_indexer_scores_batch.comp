@@ -1,0 +1,196 @@
+// vk_indexer_scores_batch.comp — batched indexer score builder (prefill +
+// batch decode), mirror of Metal kernel_dsv4_indexer_scores_tiled.
+//
+// Grid (ceil(n_comp/32), ceil(n_tokens/8)) x 128 threads. Each workgroup
+// covers an 8-token x 32-compressed-row tile: compressed rows are staged in
+// shared memory once (f16-rounded, like the Metal half staging), then for
+// every head the Q tile is staged (f16-rounded) and each lane accumulates
+// two cells (cell0 = lane, cell1 = lane+32 of the Metal cell mapping):
+//
+//     score[t][c] = sum_h relu(dot(Q[t,h], K[c])) * W[t][h] * scale
+//
+// with causal visibility masking on store: comps >= (pos0+t+1)/ratio get
+// -inf (bit pattern 0xff800000), matching Metal's -INFINITY.
+//
+// Spec constant QUALITY (0 = f16 staging, Metal default; 1 = f32 staging,
+// Metal quality mode kernel_dsv4_indexer_scores_tiled_f32). Products of
+// f16-rounded values are exact in fp32, so the f16 path is value-identical
+// to Metal's half matrix inputs with fp32 accumulate; only the summation
+// order differs (tolerance-tested at 5e-4).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(constant_id = 0) const uint QUALITY = 0u;
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 q;       // f32 [n_tokens][n_head][head_dim]
+    RefF32 w;       // f32 [n_tokens][n_head]
+    RefF32 comp;    // f32 [n_comp][head_dim]
+    RefF32W scores; // f32 [n_tokens][n_comp]
+    uint n_comp;
+    uint n_tokens;
+    uint n_head;
+    uint head_dim;
+    uint pos0;
+    uint ratio;
+    uint q_token_stride;  // bytes
+    uint q_head_stride;   // bytes
+    uint w_token_stride;  // bytes
+    uint comp_row_stride; // bytes
+    uint score_token_stride; // bytes
+    float scale;
+} pc;
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+shared float qtg[8 * 128];   /* [8][128] staged Q tile */
+shared float ktg[32 * 128];  /* [32][128] staged compressed rows */
+
+#define NEG_INF intBitsToFloat(0xff800000)
+
+/* f32 -> f16 rounding -> f32 (RNE; RADV packHalf2x16 is RTZ, see plan.md). */
+float f16r(float x) {
+    uint bits = floatBitsToUint(x);
+    const uint sign = (bits >> 16) & 0x8000u;
+    const int e = int((bits >> 23) & 0xffu) - 127 + 15;
+    const uint m = bits & 0x7fffffu;
+    uint h;
+    if (((bits >> 23) & 0xffu) == 0xffu) {
+        h = sign | 0x7c00u | (m != 0u ? 0x200u : 0u);
+    } else if (e >= 0x1f) {
+        h = sign | 0x7c00u;
+    } else if (e <= 0) {
+        const uint sm = m | 0x800000u;
+        const int shift = 14 - e;
+        if (shift >= 25) {
+            h = sign;
+        } else {
+            uint r = sm >> shift;
+            const uint rem = sm & ((1u << shift) - 1u);
+            const uint hbit = 1u << (shift - 1);
+            if (rem > hbit || (rem == hbit && (r & 1u) != 0u)) r++;
+            h = sign | r;
+        }
+    } else {
+        h = (uint(e) << 10) | (m >> 13);
+        const uint rem = m & 0x1fffu;
+        if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) h++;
+        h = sign | h;
+    }
+    return unpackHalf2x16(h).x;
+}
+
+float stage(float v) {
+    return QUALITY != 0u ? v : f16r(v);
+}
+
+void main() {
+    const uint c0 = gl_WorkGroupID.x * 32u;
+    const uint t0 = gl_WorkGroupID.y * 8u;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sg = gl_SubgroupID;
+
+    const uint last_token = min(t0 + 8u, pc.n_tokens);
+    const uint max_visible = last_token > t0 ?
+        min((pc.pos0 + last_token) / pc.ratio, pc.n_comp) : 0u;
+
+    const uint comp_stride = pc.comp_row_stride >> 2u;
+    const uint qh_stride = pc.q_head_stride >> 2u;
+    const uint qt_stride = pc.q_token_stride >> 2u;
+    const uint wt_stride = pc.w_token_stride >> 2u;
+    const uint sc_stride = pc.score_token_stride >> 2u;
+
+    if (c0 >= max_visible) {
+        for (uint i = tid; i < 8u * 32u; i += 128u) {
+            const uint r = i / 32u;
+            const uint cc = i - r * 32u;
+            const uint token = t0 + r;
+            const uint comp = c0 + cc;
+            if (token < pc.n_tokens && comp < pc.n_comp) {
+                pc.scores.v[token * sc_stride + comp] = NEG_INF;
+            }
+        }
+        return;
+    }
+
+    /* Stage compressed index rows once (edge comps zero-padded). */
+    for (uint i = tid; i < 32u * 128u; i += 128u) {
+        const uint cc = i / 128u;
+        const uint d = i - cc * 128u;
+        const uint comp = c0 + cc;
+        float v = 0.0f;
+        if (comp < pc.n_comp) {
+            v = stage(pc.comp.v[comp * comp_stride + d]);
+        }
+        ktg[i] = v;
+    }
+
+    /* Two cells per lane (Metal cell0/cell1 mapping: row = cell>>3,
+     * col-in-simdgroup = cell&7; simdgroup sg owns cols sg*8..sg*8+7). */
+    const uint cell0 = lane;
+    const uint cell1 = lane + 32u;
+    const uint row0 = cell0 >> 3u;
+    const uint row1 = cell1 >> 3u;
+    const uint sub0 = cell0 & 7u;
+    const uint sub1 = cell1 & 7u;
+    const uint col0 = sg * 8u + sub0;
+    const uint col1 = sg * 8u + sub1;
+    const uint token0 = t0 + row0;
+    const uint token1 = t0 + row1;
+    const uint comp0 = c0 + col0;
+    const uint comp1 = c0 + col1;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    barrier();
+
+    for (uint head = 0u; head < pc.n_head; head++) {
+        /* Stage the Q tile for the eight tokens (edge tokens zero-padded). */
+        for (uint i = tid; i < 8u * 128u; i += 128u) {
+            const uint r = i / 128u;
+            const uint d = i - r * 128u;
+            const uint token = t0 + r;
+            float v = 0.0f;
+            if (token < pc.n_tokens) {
+                v = stage(pc.q.v[token * qt_stride + head * qh_stride + d]);
+            }
+            qtg[i] = v;
+        }
+        barrier();
+
+        float s0 = 0.0f;
+        float s1 = 0.0f;
+        for (uint d = 0u; d < 128u; d++) {
+            s0 += qtg[row0 * 128u + d] * ktg[col0 * 128u + d];
+            s1 += qtg[row1 * 128u + d] * ktg[col1 * 128u + d];
+        }
+        if (token0 < pc.n_tokens && comp0 < pc.n_comp) {
+            const float wv = pc.w.v[token0 * wt_stride + head];
+            acc0 += max(s0, 0.0f) * (wv * pc.scale);
+        }
+        if (token1 < pc.n_tokens && comp1 < pc.n_comp) {
+            const float wv = pc.w.v[token1 * wt_stride + head];
+            acc1 += max(s1, 0.0f) * (wv * pc.scale);
+        }
+        barrier();
+    }
+
+    if (token0 < pc.n_tokens && comp0 < pc.n_comp) {
+        const uint visible = min((pc.pos0 + token0 + 1u) / pc.ratio, pc.n_comp);
+        pc.scores.v[token0 * sc_stride + comp0] = comp0 < visible ? acc0 : NEG_INF;
+    }
+    if (token1 < pc.n_tokens && comp1 < pc.n_comp) {
+        const uint visible = min((pc.pos0 + token1 + 1u) / pc.ratio, pc.n_comp);
+        pc.scores.v[token1 * sc_stride + comp1] = comp1 < visible ? acc1 : NEG_INF;
+    }
+}

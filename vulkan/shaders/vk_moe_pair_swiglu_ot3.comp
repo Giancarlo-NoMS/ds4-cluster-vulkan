@@ -1,0 +1,225 @@
+// vk_moe_pair_swiglu_ot3.comp — OT-3 ALU variant of vk_moe_pair_swiglu
+// (selected by DS4_VK_MOE_LOAD_MODE=4). Bit-identical math; fewer inner
+// VALU ops:
+//   1. the 64-bit IQ2S_GRID LUT values are split into two 32-bit halves
+//      and the per-element bytes come from bitfieldExtract (V_BFE_U32,
+//      1 op) instead of 64-bit shift+and (3 ops);
+//   2. the l/j loops are pragma-unrolled so the byte shifts, the gidx
+//      select chains and the sign masks become compile-time constants.
+// The sign select+mul is KEPT: analysis showed the float-XOR and
+// (gv^m)-m formulations cost the same or more per element once the sign
+// bit must be extracted per element (the spread amortization does not
+// survive the borrow problem of byte-wise two's complement). Expected
+// inner-loop cut: ~7 -> ~5-6 ops/element.
+
+// vk_moe_pair_swiglu.comp — routed-expert IQ2_XXS gate/up pair matvec +
+// SwiGLU tail, mirror of Metal kernel_mul_mv_id_iq2_xxs_pair_swiglu_f32
+// (the _id_ variant: expert addresses are resolved IN-KERNEL from the
+// GPU-side `selected` ids — no host readback, no per-expert address
+// table, no submit+wait per layer; the router finalize's RAW on
+// selected/weights is covered by the coarse dispatch barrier).
+//
+// Grid (row_groups, n_tokens, n_expert): tgpig.y = token, tgpig.z =
+// expert slot. Each workgroup = 2 wave32 simdgroups x 32 lanes; a wave
+// covers N_R0=4 output rows (gate AND up) of one expert: lanes stream
+// the 32-elem IQ2_XXS chunks of the 4096-wide row (block_iq2_xxs =
+// {u16 d; u16 qs[32]}, 66 B; 16 blocks/row), dequantize through the
+// grid/ksigns LUTs (compile-time const arrays — read from the shader
+// constant bank instead of re-staging 256+128 entries into LDS with a
+// barrier in every workgroup), fp32 accumulate, and the tail writes
+// mid[slot][row] = silu(gate)*up*route_weight with the clamp.
+// Block fields are read through buffer_reference views constructed over
+// the raw row addresses (d at +0 as u16, qs at +2).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_NV_explicit_typecast : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "iq2_tables.inc"
+
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefI32 { int v[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    uint64_t gate_base; // device address VALUE of expert 0's gate rows
+    uint64_t up_base;   // device address VALUE of expert 0's up rows
+    RefF32 x;           // f32 [n_tokens][expert_in_dim]
+    uint64_t x_raw;     // raw address of x (unused in this file; kept so the
+                        // push-constant layout matches the AB variant)
+    RefF32W dst_gate;   // f32 [n_tokens][n_expert][expert_mid_dim]
+    RefF32W dst_up;     // f32 [n_tokens][n_expert][expert_mid_dim]
+    RefF32W dst_mid;    // f32 [n_tokens][n_expert][expert_mid_dim]
+    RefF32 weights;     // f32 [n_tokens][n_expert] route weights
+    RefI32 selected;    // i32 [n_tokens][n_expert] expert ids
+    uint ne00;          // expert_in_dim (4096)
+    uint ne0;           // expert_mid_dim (2048)
+    uint ne00_tok;      // expert_in_dim * 4 (x token stride, bytes)
+    uint nb01;          // gate row bytes (66 * ne00/256)
+    uint nb02;          // gate expert bytes (expert stride)
+    uint ne02;          // n_total_expert (id bounds)
+    float clamp;
+    uint n_expert;
+    int tp_base;    /* TP-EP: first owned expert id (0 when world<2) */
+    int tp_count;   /* TP-EP: owned expert count (0 = no split) */
+} pc;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+/* P6.4 A/B: the IQ2S_GRID/IQ2S_KSIGNS compile-time const arrays are
+ * indexed DIRECTLY (compiler-managed constant bank) instead of being
+ * re-staged into threadgroup memory with a barrier in every workgroup
+ * (1536 workgroups/layer x 43 layers re-staged the same 384 entries
+ * from the constant bank into LDS -- ~66k barriers/token). The Metal
+ * kernel stages into threadgroup memory; this is the Phase-5 A/B
+ * variant. Parity-identical values either way. */
+void main() {
+    const uint slot = gl_WorkGroupID.z;
+    const uint token = gl_WorkGroupID.y;
+    const uint r0 = gl_WorkGroupID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sg = gl_SubgroupID;
+
+    const uint NSG = 2u;
+    const uint NR0 = 4u;
+    const uint first_row = (r0 * NSG + sg) * NR0;
+    const uint nb = pc.ne00 / 256u;         /* blocks per row */
+    const uint nb32 = nb * 8u;              /* 32-elem chunks */
+
+    /* expert id -> base address (Metal _id_ variant). Invalid ids (never
+     * produced by the router; defensive only) skip the slot like Metal's
+     * early return: mid for that slot is left untouched and the sum6
+     * kernel skips it too, so no address is ever dereferenced. */
+    const uint addr_idx = token * pc.n_expert + slot;
+    const int exp_id = pc.selected.v[addr_idx];
+    if (exp_id < 0 || uint(exp_id) >= pc.ne02) return;
+    uint expo = uint(exp_id);
+    if (pc.tp_count > 0) {
+        /* TP-EP ownership: only the resident contiguous range is mapped
+         * at the base pointers; non-owned experts are the peer's. */
+        if (expo < uint(pc.tp_base) || expo >= uint(pc.tp_base + pc.tp_count)) return;
+        expo -= uint(pc.tp_base);
+    }
+    const uint64_t eoff = uint64_t(expo) * pc.nb02;
+    const uint64_t goff = pc.gate_base + eoff +
+                          (uint64_t)first_row * pc.nb01;
+    const uint64_t uoff = pc.up_base + eoff +
+                          (uint64_t)first_row * pc.nb01;
+
+    const uint ix = lane;
+
+    float sumg[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float sumu[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+    for (uint ib32 = ix; ib32 < nb32; ib32 += 32u) {
+        float yl[32];
+        /* the x chunk advances WITH the chunk index (Metal: y4 += 32*32 per
+         * iteration); the old code kept xb loop-invariant and reused the
+         * lane's first chunk for every block. */
+        for (uint i = 0u; i < 32u; i++) {
+            yl[i] = pc.x.v[ib32 * 32u + i + token * (pc.ne00_tok >> 2u)];
+        }
+
+        const uint ibl = ib32 / 8u;         /* block within the row */
+        const uint ib = ib32 % 8u;          /* chunk within the block */
+        const uint qb = 2u + 8u * ib;       /* u16 offset of the 4 u16s */
+
+        for (uint row = 0u; row < NR0; row++) {
+            const uint64_t gb = goff + (uint64_t)ibl * 66u +
+                                (uint64_t)row * pc.nb01;
+            const uint64_t ub = uoff + (uint64_t)ibl * 66u +
+                                (uint64_t)row * pc.nb01;
+
+            RefU16 qg = RefU16(gb + qb);
+            RefU16 qu = RefU16(ub + qb);
+            RefU16 dg_ref = RefU16(gb);
+            RefU16 du_ref = RefU16(ub);
+
+            const uint aux32g = (uint(qg.v[2])) | (uint(qg.v[3]) << 16u);
+            const uint aux32u = (uint(qu.v[2])) | (uint(qu.v[3]) << 16u);
+            const float dg = float(unpackFloat2x16(uint(dg_ref.v[0])).x) *
+                             (0.5f + float(aux32g >> 28u));
+            const float du = float(unpackFloat2x16(uint(du_ref.v[0])).x) *
+                             (0.5f + float(aux32u >> 28u));
+
+            float sg_acc = 0.0f;
+            float su_acc = 0.0f;
+            /* grid indices: the 4 BYTES of the two u16s (lo, hi, lo, hi),
+             * exactly like the CPU reference's aux8[0..3] view. The old
+             * low-byte-only extraction was self-consistent with the
+             * harness oracle but read the wrong grid rows for real data. */
+            const uint gidx0 = uint(qg.v[0]) & 0xffu;
+            const uint gidx1 = uint(qg.v[0]) >> 8u;
+            const uint gidx2 = uint(qg.v[1]) & 0xffu;
+            const uint gidx3 = uint(qg.v[1]) >> 8u;
+            const uint uidx0 = uint(qu.v[0]) & 0xffu;
+            const uint uidx1 = uint(qu.v[0]) >> 8u;
+            const uint uidx2 = uint(qu.v[1]) & 0xffu;
+            const uint uidx3 = uint(qu.v[1]) >> 8u;
+            /* OT-3: 32-bit halves so bitfieldExtract is a single V_BFE_U32
+             * (the 64-bit shift+and of the baseline is 2+1 ops). The
+             * l-select chains fold to constants under the unroll (no local
+             * array: a dynamically-indexed array would spill to scratch). */
+            #pragma unroll
+            for (uint l = 0u; l < 4u; ++l) {
+                const uint64_t gride = IQ2S_GRID[l == 0u ? gidx0 :
+                                                   (l == 1u ? gidx1 :
+                                                    (l == 2u ? gidx2 : gidx3))];
+                const uint64_t gride_u = IQ2S_GRID[l == 0u ? uidx0 :
+                                                     (l == 1u ? uidx1 :
+                                                      (l == 2u ? uidx2 : uidx3))];
+                const uint gride_lo = uint(gride);
+                const uint gride_hi = uint(gride >> 32u);
+                const uint gride_ulo = uint(gride_u);
+                const uint gride_uhi = uint(gride_u >> 32u);
+                const uint signg = IQ2S_KSIGNS[(aux32g >> (7u * l)) & 127u];
+                const uint signu = IQ2S_KSIGNS[(aux32u >> (7u * l)) & 127u];
+                #pragma unroll
+                for (uint j = 0u; j < 8u; ++j) {
+                    const uint gb = j < 4u ? gride_lo : gride_hi;
+                    const uint ub = j < 4u ? gride_ulo : gride_uhi;
+                    const uint sh = j < 4u ? 8u * j : 8u * (j - 4u);
+                    const int gv = int(bitfieldExtract(gb, int(sh), 8));
+                    const int uv = int(bitfieldExtract(ub, int(sh), 8));
+                    const uint mask = 1u << j;
+                    sg_acc += yl[8u * l + j] * float(gv) *
+                              ((signg & mask) != 0u ? -1.0f : 1.0f);
+                    su_acc += yl[8u * l + j] * float(uv) *
+                              ((signu & mask) != 0u ? -1.0f : 1.0f);
+                }
+            }
+            sumg[row] += dg * sg_acc;
+            sumu[row] += du * su_acc;
+        }
+    }
+
+    const uint out_base = (token * pc.n_expert + slot) * pc.ne0;
+    for (uint row = 0u; row < NR0 && first_row + row < pc.ne0; ++row) {
+        const float g = subgroupAdd(sumg[row]);
+        const float u = subgroupAdd(sumu[row]);
+        if (lane == 0u) {
+            pc.dst_gate.v[out_base + first_row + row] = g * 0.25f;
+            pc.dst_up.v[out_base + first_row + row] = u * 0.25f;
+
+            float gv = g * 0.25f;
+            float uv = u * 0.25f;
+            if (pc.clamp > 1.0e-6f) {
+                gv = min(gv, pc.clamp);
+                uv = clamp(uv, -pc.clamp, pc.clamp);
+            }
+            const float silu = gv / (1.0f + exp(-gv));
+            /* route weights are per-(token,slot): [n_tokens][n_expert] */
+            pc.dst_mid.v[out_base + first_row + row] =
+                silu * uv * pc.weights.v[addr_idx];
+        }
+    }
+}

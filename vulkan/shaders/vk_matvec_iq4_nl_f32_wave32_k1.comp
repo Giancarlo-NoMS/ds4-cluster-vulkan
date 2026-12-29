@@ -1,0 +1,47 @@
+// EXPERIMENTAL / QUARANTINED: native GGUF IQ4_NL, Wave32, one accumulator.
+// Geometry is one 32-lane subgroup and one output row per workgroup.  This is
+// the control for the K4 scheduling A/B: it uses the same aligned u16 packed
+// payload mapping, but retains one dependent accumulation chain.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_matvec_iq4_nl_f32_wave32_common.glsl"
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint block_lane = lane >> 3u;
+    const uint flat_id = gl_WorkGroupID.y;
+    if (flat_id >= pc.n_tokens * pc.n_slots) return;
+
+    const uint row = gl_WorkGroupID.x;
+    const bool row_valid = row < pc.out_dim;
+    const uint expert = pc.selected.v[flat_id];
+    if (expert >= pc.n_total_experts) return;
+
+    const uint blocks = pc.in_dim / 32u;
+    const uint act_base = flat_id * pc.in_dim;
+    float acc = 0.0f;
+
+    if (row_valid) {
+        for (uint base = 0u; base < blocks; base += 4u) {
+            const uint block = base + block_lane;
+            if (block < blocks) {
+                iq4_accum_block(
+                    iq4_block_addr(expert, row, block, blocks),
+                    act_base + block * 32u + (lane & 7u) * 4u, acc);
+            }
+        }
+    }
+
+    const float sum = subgroupAdd(acc);
+    if (row_valid && lane == 0u)
+        pc.dst.data[flat_id * pc.out_dim + row] = sum;
+}

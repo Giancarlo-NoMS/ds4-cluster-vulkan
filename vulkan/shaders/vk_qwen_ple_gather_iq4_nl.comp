@@ -1,0 +1,60 @@
+// vk_qwen_ple_gather_iq4_nl.comp — PLE selected-row staging/dequant.
+//
+// `row_bases` contains absolute device addresses for the rows selected by the
+// CPU hash stage.  Keeping one address per requested row makes this valid for
+// a multipart model arena whose imported buffers are not linearly adjacent.
+// The output is contiguous F32 [n_rows][row_dim], ready for the PLE
+// projections.  One invocation writes one dequantized element; this first
+// version deliberately keeps the contract simple and auditable.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefU8  { uint8_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t v[]; };
+layout(buffer_reference, std430) buffer RefF32 { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefU64 row_bases; /* absolute address per selected row */
+    RefF32 dst;       /* contiguous F32 [n_rows][row_dim] */
+    uint row_dim;     /* multiple of 32 */
+    uint n_rows;
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+const int kvalues_iq4nl[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113);
+
+float f16_bits(uint16_t bits) {
+    return unpackFloat2x16(uint(bits)).x;
+}
+
+void main() {
+    const uint index = gl_GlobalInvocationID.x;
+    const uint64_t total = uint64_t(pc.row_dim) * uint64_t(pc.n_rows);
+    if (uint64_t(index) >= total || pc.row_dim == 0u ||
+        (pc.row_dim & 31u) != 0u)
+        return;
+
+    const uint row = index / pc.row_dim;
+    const uint element = index - row * pc.row_dim;
+    const uint block = element / 32u;
+    const uint lane = element & 31u;
+    const uint byte = lane & 15u;
+    const bool high = lane >= 16u;
+    const uint64_t row_base = pc.row_bases.v[row];
+    if (row_base == 0ul)
+        return;
+    const uint64_t block_base = row_base + uint64_t(block) * 18ul;
+    const uint16_t d = RefU16(block_base).v[0];
+    const uint packed = uint(RefU8(block_base + 2ul).v[byte]);
+    const uint q = high ? (packed >> 4u) : (packed & 15u);
+    pc.dst.v[index] = f16_bits(d) * float(kvalues_iq4nl[q]);
+}

@@ -1,0 +1,174 @@
+// vk_qwen_moe_grouped_iq4_nl_r16.comp — grouped IQ4_NL down producer,
+// 16 output rows per workgroup.
+//
+// Structural variant of vk_qwen_moe_grouped_iq4_nl.comp for the small-expert
+// prefill regime (mean ~2.5 routed rows per expert at M=128).  The production
+// kernel launches one 32-lane workgroup per (4 output rows, expert); with only
+// a handful of entries the per-block weight staging and its two barriers
+// dominate (20 blocks * 2 barriers per workgroup).  This variant:
+//   - covers 16 output rows per workgroup (4 per 8-lane cluster),
+//   - decodes the full expert weight slice (16 rows x K) into LDS once,
+//   - runs the entry loop with no per-block barriers.
+//
+// Arithmetic is bit-identical to the production kernel: same kvalues codebook,
+// same 32-value integer dot split over the 8 lanes of a cluster, same
+// subgroupClusteredAdd(packed, 8) block sum, same
+// acc += f16(wd) * f16(xd) * float(block_sum) in ascending block order, same
+// down_slots/partials layouts.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+struct block_iq4_nl {
+    uint16_t d;
+    uint8_t qs[16];
+};
+struct block_q8_0 {
+    uint16_t d;
+    int8_t qs[32];
+};
+
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefIQ4NL { block_iq4_nl blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefQ8_0 { block_q8_0 blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+/* 72 B push constants. MUST match qwen_moe_rl_grouped_down_args_t. */
+layout(push_constant, std430) uniform PC {
+    RefU64 down_bases;   /* absolute address per expert */
+    RefQ8_0 mid_q8;      /* Q8_0 [token][slot][in_dim/32] */
+    RefU32 entries;      /* u32x4 {token, slot, expert, 0} */
+    RefU32 offsets;      /* u32 [n_owned + 1] */
+    RefF32W down_slots;  /* f32 [entry][out_dim] (reduce input) */
+    RefF32W partials;    /* f32 [token][slot][out_dim] (diagnostic) */
+    uint in_dim;
+    uint out_dim;
+    uint n_slots;
+    uint n_tokens;
+    uint n_total_experts;
+    uint n_owned;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+#define ROWS 16u
+#define MAXB 32u /* in_dim/32 <= 32 (640 real -> 20) */
+#define MAXM 32u
+
+const int kvalues_iq4nl[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113);
+
+float f16_bits(uint16_t bits) { return unpackFloat2x16(uint(bits)).x; }
+
+/* Decoded weights: [row][block][pack] uint packing four int8 codebook
+ * entries (value v = pack*4+k). */
+shared uint sw_q[ROWS][MAXB][8];
+shared float sw_d[ROWS][MAXB];
+shared float acc[ROWS][MAXM];
+shared uint stok[MAXM];
+shared uint sslot[MAXM];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint cluster = lane >> 3u;
+    const uint pack = lane & 7u;
+    const uint expert = gl_WorkGroupID.y;
+    const uint row0 = gl_WorkGroupID.x * ROWS;
+    if (expert >= pc.n_total_experts || row0 >= pc.out_dim) return;
+    const uint off = pc.offsets.v[expert];
+    const uint m = pc.offsets.v[expert + 1u] - off;
+    const uint filter_mode = pc.n_owned >> 30u;
+    const uint filter_threshold = pc.n_owned & 0x3fffffffu;
+    if (filter_mode == 1u && m >= filter_threshold) return; /* large path */
+    if (filter_mode == 2u && m < filter_threshold) return;  /* small path */
+    if (m == 0u) return;
+
+    const uint blocks_per_row = pc.in_dim / 32u;
+    if (blocks_per_row == 0u || blocks_per_row > MAXB) return;
+
+    /* Decode the full 16-row weight slice once.  Each lane owns a run of
+     * (row, block, pack) units; a unit packs the four codebook values of one
+     * dot4 into a single dword. */
+    const uint units = ROWS * blocks_per_row * 8u;
+    for (uint u = lane; u < units; u += 32u) {
+        const uint row = u / (blocks_per_row * 8u);
+        const uint rem = u % (blocks_per_row * 8u);
+        const uint b = rem >> 3u;
+        const uint pk = rem & 7u;
+        const uint64_t addr = pc.down_bases.v[expert] +
+            uint64_t(row0 + row) * uint64_t(blocks_per_row) * 18u +
+            uint64_t(b) * 18u;
+        RefIQ4NL rb = RefIQ4NL(addr);
+        uint packed = 0u;
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            const uint v = pk * 4u + k;
+            const uint qb = uint(rb.blocks[0].qs[v & 15u]);
+            const uint idx = (qb >> (4u * (v >> 4u))) & 15u;
+            packed |= (uint(kvalues_iq4nl[idx]) & 255u) << (8u * k);
+        }
+        sw_q[row][b][pk] = packed;
+        if (pk == 0u)
+            sw_d[row][b] = f16_bits(rb.blocks[0].d);
+    }
+    memoryBarrierShared();
+    barrier();
+
+    for (uint base = 0u; base < m; base += MAXM) {
+        const uint mc = m - base < MAXM ? m - base : MAXM;
+        if (lane < mc) {
+            const uint e = off + base + lane;
+            stok[lane] = pc.entries.v[e * 4u + 0u];
+            sslot[lane] = pc.entries.v[e * 4u + 1u];
+        }
+        for (uint i = lane; i < ROWS * mc; i += 32u)
+            acc[i / mc][i % mc] = 0.0f;
+        memoryBarrierShared();
+        barrier();
+
+        for (uint b = 0u; b < blocks_per_row; b++) {
+            for (uint jc = 0u; jc < mc; jc++) {
+                const uint mid_block =
+                    (stok[jc] * pc.n_slots + sslot[jc]) * blocks_per_row + b;
+                const float xd = f16_bits(pc.mid_q8.blocks[mid_block].d);
+                uint xbits = 0u;
+                [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                    const uint v = pack * 4u + k;
+                    xbits |= (uint(pc.mid_q8.blocks[mid_block].qs[v]) &
+                              255u) << (8u * k);
+                }
+                [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                    const uint row = cluster * 4u + i;
+                    const int packed = dotPacked4x8EXT(
+                        int(sw_q[row][b][pack]), int(xbits));
+                    const int block_sum = subgroupClusteredAdd(packed, 8u);
+                    if (pack == 0u)
+                        acc[row][jc] += sw_d[row][b] * xd *
+                                        float(block_sum);
+                }
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+
+        for (uint i = lane; i < ROWS * mc; i += 32u) {
+            const uint row = i / mc;
+            const uint jc = i % mc;
+            const uint e = off + base + jc;
+            pc.down_slots.v[e * pc.out_dim + row0 + row] = acc[row][jc];
+            pc.partials.v[(stok[jc] * pc.n_slots + sslot[jc]) *
+                          pc.out_dim + row0 + row] = acc[row][jc];
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+}

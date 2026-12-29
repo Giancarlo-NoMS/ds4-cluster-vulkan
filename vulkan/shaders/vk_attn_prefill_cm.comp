@@ -1,0 +1,425 @@
+// vk_attn_prefill_cm.comp — DeepSeek V4 MLA prefill attention with
+// cooperative matrices (gfx11 WMMA f16 16x16x16).  Dispatched by
+// ds4_vk_attn_prefill_common behind DS4_VK_ATTN_PREFILL_CM (default ON
+// single-node, gated outside the TP pair).
+//
+// Geometry: one workgroup = 4 wave32 (128 lanes) = 16 queries x 1 head.
+// Wave w owns the 128-dim slice [w*128, w*128+128) of both the QK^T
+// reduction and the PV output; the four partial scores are summed through
+// LDS, so no single wave ever needs more than 8 accumulator fragments
+// (16x16 f32 = 64 VGPR) for O.
+//
+// Softmax: two passes over the keys (like vk_qwen_attention_wmma_dense).
+// Pass 1 computes the row max m over all keys (+ the virtual sink); pass 2
+// recomputes the scores, applies exp(s*scale - m) and accumulates P*V.
+// The O accumulator is therefore never rescaled, which is what makes a
+// register-resident cooperative-matrix O possible (a coopmat fragment has
+// no element access).
+//
+// Key order and masks mirror vk_attn_prefill_tiled.comp: raw keys first
+// (logical position first_kpos+k, causal + window), then compressed keys
+// (visibility (qpos+1)/ratio, or the additive cmask bias, or top-k ids),
+// then the virtual sink.
+//
+// Layout note: the raw K/V rows must already be f16 here (a coopmat load
+// cannot convert).  The prototype takes the pre-converted buffer through
+// the `comp32` push-constant slot; production would need a small
+// f32->f16 pass over the visible raw span (vk_qwen_f32_to_f16 is exactly
+// that conversion, ~0.06 ms/chunk/layer).
+//
+// Push constants are the 108-B prefix of ds4_vk_attn_prefill_args so the
+// same dispatch args drive the prototype and the production kernels.
+
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(buffer_reference, std430) readonly buffer Bf32 { float v[]; };
+layout(buffer_reference, std430) readonly buffer Bf16 { float16_t v[]; };
+layout(buffer_reference, std430) readonly buffer Bf32v4 { vec4 data[]; };
+layout(buffer_reference, std430) readonly buffer Bi32 { int v[]; };
+layout(buffer_reference, std430) buffer Bf32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    Bf32 q;
+    Bf32 raw;
+    Bf16 comp;
+    Bf32 comp32;   /* prototype: pre-converted f16 raw rows */
+    Bf32 cmask;
+    Bf32 sinks;
+    Bf32W dst;
+    uint n_q;
+    uint pos0;
+    uint first_kpos;
+    uint n_kv;
+    uint n_comp;
+    uint window;
+    uint ratio;
+    uint flags;
+    uint n_head;
+    uint head_dim;
+    uint raw_cap;
+    uint raw_start;
+    float scale;
+} pc;
+
+#define RB 16u
+#define HD 512u
+#define DW 128u
+#define KT 16u
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+shared float16_t q_tile[RB * HD];        /* 16 KB: Q f16 [16][512] */
+shared float s_tile[2][4 * RB * KT];     /* 8 KB: per-wave partial scores */
+shared float16_t p_tile[2][RB * KT];     /* 1 KB: P f16 [16][16] */
+shared float row_inv[RB];                /* 1/l per query row */
+shared uint raw_union[2][4];             /* union of the 16 raw windows */
+shared uint comp_union[4];               /* union of the 16 comp bounds */
+
+coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> cm_a;
+coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> cm_b;
+coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cm_s;
+coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cm_o[8];
+
+const float NEG_FLT_HALF = -1.7014118e+38;
+const float NEG_INF = -1.7014118e+38;
+
+/* RNE f16 rounding (same as the production kernels: RADV packHalf2x16 is
+ * RTZ, so the cast goes through an explicit round-to-nearest-even). */
+float f16r(float x) {
+    uint bits = floatBitsToUint(x);
+    const uint sign = (bits >> 16) & 0x8000u;
+    const int e = int((bits >> 23) & 0xffu) - 127 + 15;
+    const uint m = bits & 0x7fffffu;
+    uint h;
+    if (((bits >> 23) & 0xffu) == 0xffu) {
+        h = sign | 0x7c00u | (m != 0u ? 0x200u : 0u);
+    } else if (e >= 0x1f) {
+        h = sign | 0x7c00u;
+    } else if (e <= 0) {
+        const uint sm = m | 0x800000u;
+        const int shift = 14 - e;
+        if (shift >= 25) {
+            h = sign;
+        } else {
+            uint r = sm >> shift;
+            const uint rem = sm & ((1u << shift) - 1u);
+            const uint hbit = 1u << (shift - 1);
+            if (rem > hbit || (rem == hbit && (r & 1u) != 0u)) r++;
+            h = sign | r;
+        }
+    } else {
+        h = (uint(e) << 10) | (m >> 13);
+        const uint rem = m & 0x1fffu;
+        if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) h++;
+        h = sign | h;
+    }
+    return unpackHalf2x16(h).x;
+}
+
+/* 8-lane (cluster of 8 consecutive lanes) max/sum: lanes with the same
+ * lane>>3 own the same query row. */
+float red8_max(float x) {
+    x = max(x, subgroupShuffleXor(x, 1u));
+    x = max(x, subgroupShuffleXor(x, 2u));
+    x = max(x, subgroupShuffleXor(x, 4u));
+    return x;
+}
+float red8_add(float x) {
+    x += subgroupShuffleXor(x, 1u);
+    x += subgroupShuffleXor(x, 2u);
+    x += subgroupShuffleXor(x, 4u);
+    return x;
+}
+
+/* top-k membership: the per-query id list is ascending, so a monotone
+ * cursor per lane decides visibility in O(1) amortized per key. */
+bool tk_visible(Bi32 ids, uint base, uint n, inout uint cur, uint c) {
+    while (cur < n) {
+        const int id = ids.v[base + cur];
+        if (id < 0 || uint(id) >= pc.n_comp) { cur++; continue; }
+        if (uint(id) < c) { cur++; continue; }
+        return uint(id) == c;
+    }
+    return false;
+}
+
+/* Mask the two key columns owned by this lane (causal + window for raw
+ * keys, visibility or top-k ids for compressed keys). */
+void mask_pair(uint kb, uint n_raw_blk, uint c0,
+               bool raw_any, uint raw_lo, uint raw_hi, uint comp_hi,
+               inout float s0, inout float s1) {
+    if (kb < n_raw_blk) {
+        const uint k0 = kb * KT + c0;
+        if (!(raw_any && k0 >= raw_lo && k0 <= raw_hi)) s0 = NEG_INF;
+        if (!(raw_any && k0 + 1u >= raw_lo && k0 + 1u <= raw_hi)) s1 = NEG_INF;
+    } else {
+        const uint c = (kb - n_raw_blk) * KT + c0;
+        if (c >= comp_hi) s0 = NEG_INF;
+        if (c + 1u >= comp_hi) s1 = NEG_INF;
+    }
+}
+
+/* Effective score of the two keys owned by this lane: visibility
+ * (causal/window for raw; visibility or top-k for compressed) plus the
+ * additive cmask bias.  Pass 1 (row max) and pass 2 (exp+PV) MUST call
+ * this same function: the bias changes the effective maximum, and a
+ * positive bias excluded from `m` can push exp(s - m) past the f16 range
+ * before P is rounded.  `row_ok` is false for the query lanes of a
+ * partial final tile: those lanes have no output row, so they must not
+ * read the per-row masks/ids (the read would leave the n_q contract).
+ * All lanes still reach the barriers because the caller keeps the loop
+ * uniform. */
+void eff_pair(uint kb, uint n_raw_blk, uint c0, bool is_raw, bool row_ok,
+              bool use_topk, bool use_cmask, bool raw_any,
+              uint raw_lo, uint raw_hi, uint comp_hi,
+              Bi32 ids, uint qrow, uint id_base,
+              inout uint cur0, inout uint cur1,
+              inout float s0, inout float s1) {
+    if (!row_ok) { s0 = NEG_INF; s1 = NEG_INF; return; }
+    if (use_topk && !is_raw) {
+        const uint cc = (kb - n_raw_blk) * KT + c0;
+        if (!tk_visible(ids, id_base, pc.ratio, cur0, cc)) s0 = NEG_INF;
+        if (!tk_visible(ids, id_base, pc.ratio, cur1, cc + 1u))
+            s1 = NEG_INF;
+    } else {
+        mask_pair(kb, n_raw_blk, c0, raw_any, raw_lo, raw_hi, comp_hi,
+                  s0, s1);
+    }
+    if (use_cmask && !is_raw) {
+        const uint c = (kb - n_raw_blk) * KT + c0;
+        if (c < pc.n_comp && s0 > -1.0e30f)
+            s0 += f16r(pc.cmask.v[qrow * pc.n_comp + c]);
+        if (c + 1u < pc.n_comp && s1 > -1.0e30f)
+            s1 += f16r(pc.cmask.v[qrow * pc.n_comp + c + 1u]);
+    }
+}
+
+/* QK^T partial for wave w over the dim slice [w*DW, (w+1)*DW). */
+coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+qk_partial(uint w, Bf16 kv, uint key0) {
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+        coopmat<float, gl_ScopeSubgroup, 16, 16,
+                gl_MatrixUseAccumulator>(0.0f);
+    for (uint j = 0u; j < DW / 16u; j++) {
+        coopMatLoad(cm_a, q_tile, w * DW + j * 16u, HD,
+                    gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(cm_b, kv.v, key0 * HD + w * DW + j * 16u, HD,
+                    gl_CooperativeMatrixLayoutColumnMajor);
+        acc = coopMatMulAdd(cm_a, cm_b, acc);
+    }
+    return acc;
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint w = lane >> 5u;        /* wave: dim slice */
+    const uint l = lane & 31u;
+    const uint q0 = gl_WorkGroupID.x * RB;
+    const uint head = gl_WorkGroupID.y;
+    const uint row = lane >> 3u;      /* softmax row owned by this lane */
+    const uint cg = lane & 7u;
+    const uint c0 = cg * 2u;
+
+    if (head >= pc.n_head || q0 >= pc.n_q) return;
+
+    /* ---- per-lane mask bounds for this query row ---- */
+    const uint qrow = q0 + row;
+    const uint qpos = pc.pos0 + qrow;
+    const bool row_ok = qrow < pc.n_q;
+    bool raw_any = false;
+    uint raw_lo = 0u, raw_hi = 0u, comp_hi = pc.n_comp;
+    const bool use_cmask = (pc.flags & 4u) != 0u;
+    if (row_ok && qpos >= pc.first_kpos) {
+        uint last = qpos - pc.first_kpos;
+        if (last >= pc.n_kv) last = pc.n_kv - 1u;
+        raw_hi = last;
+        if (pc.window != 0u && qpos >= pc.window) {
+            const uint lo_pos = qpos - pc.window + 1u;
+            if (lo_pos > pc.first_kpos) raw_lo = lo_pos - pc.first_kpos;
+        }
+        raw_any = raw_lo <= raw_hi;
+    }
+    const bool use_topk = (pc.flags & 16u) != 0u;
+    if (!use_cmask && !use_topk && pc.ratio != 0u) {
+        const uint vis = (qpos + 1u) / pc.ratio;
+        if (vis < comp_hi) comp_hi = vis;
+    }
+    /* union of the 16 raw windows: skip raw key blocks nobody can see */
+    {
+        const uint rlo = raw_any ? raw_lo : 0xffffffffu;
+        const uint rhi = raw_any ? raw_hi : 0u;
+        const uint wlo = subgroupMin(rlo), whi = subgroupMax(rhi);
+        if (l == 0u) { raw_union[0][w] = wlo; raw_union[1][w] = whi; }
+    }
+    /* AUDIT-2026-10-10 §5 D2: union of the 16 compressed visibility
+     * bounds.  Without top-k/cmask comp_hi is the causal ratio bound, so
+     * blocks past the union cannot contain a visible key for any query in
+     * the workgroup; the traversal limit below drops them.  With top-k or
+     * an additive mask the union is forced back to n_comp (individual ids
+     * or biases are not captured by a prefix bound).  Rows of a partial
+     * final tile have no output and must not widen the union. */
+    /* subgroupMax must run in uniform control flow; only the store is
+     * lane-0. */
+    const bool no_prune = (pc.flags & 32u) != 0u;
+    const uint cu = (no_prune || use_cmask || use_topk)
+                        ? pc.n_comp
+                        : (row_ok ? comp_hi : 0u);
+    const uint cu_max = subgroupMax(cu);
+    if (l == 0u) comp_union[w] = cu_max;
+
+    /* ---- stage Q [16][512] as f16 ---- */
+    {
+        const uint qstride = pc.n_head * HD;
+        Bf32v4 q4 = Bf32v4(uint64_t(pc.q));
+        const uint base4 = (q0 * qstride + head * HD) / 4u;
+        for (uint i = lane; i < RB * HD / 4u; i += 128u) {
+            const uint r = (i * 4u) / HD;
+            const uint d = (i * 4u) - r * HD;
+            float16_t v0 = float16_t(0.0f), v1 = v0, v2 = v0, v3 = v0;
+            if (q0 + r < pc.n_q) {
+                const vec4 qv =
+                    q4.data[base4 + (r * qstride) / 4u + d / 4u];
+                v0 = float16_t(f16r(qv.x));
+                v1 = float16_t(f16r(qv.y));
+                v2 = float16_t(f16r(qv.z));
+                v3 = float16_t(f16r(qv.w));
+            }
+            q_tile[r * HD + d + 0u] = v0;
+            q_tile[r * HD + d + 1u] = v1;
+            q_tile[r * HD + d + 2u] = v2;
+            q_tile[r * HD + d + 3u] = v3;
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+    uint ulo = 0xffffffffu, uhi = 0u;
+    for (uint w2 = 0u; w2 < 4u; w2++) {
+        ulo = min(ulo, raw_union[0][w2]);
+        uhi = max(uhi, raw_union[1][w2]);
+    }
+    uint comp_union_max = 0u;
+    for (uint w2 = 0u; w2 < 4u; w2++)
+        comp_union_max = max(comp_union_max, comp_union[w2]);
+
+    const uint n_raw_blk = (pc.n_kv + KT - 1u) / KT;
+    const uint n_comp_blk = (comp_union_max + KT - 1u) / KT;
+    const uint raw_active = uhi >= ulo ? (uhi / KT) + 1u : 0u;
+    const uint raw_first = raw_active != 0u ? ulo / KT : 0u;
+    const uint nblk = (raw_active - raw_first) + n_comp_blk;
+    Bf16 raw16 = Bf16(uint64_t(pc.comp32));
+    Bi32 ids = Bi32(uint64_t(pc.cmask));
+    const uint id_base = qrow * pc.ratio;
+    uint tk_cur0 = 0u, tk_cur1 = 0u;
+
+    /* ---- pass 1: row max over all keys ---- */
+    float mx0 = NEG_FLT_HALF, mx1 = NEG_FLT_HALF;
+    #pragma unroll 1
+    for (uint i = 0u; i < nblk; i++) {
+        const uint b = i & 1u;
+        const bool is_raw = i < raw_active - raw_first;
+        const uint kb = is_raw ? (raw_first + i) : (n_raw_blk + (i - (raw_active - raw_first)));
+        Bf16 kv = is_raw ? raw16 : pc.comp;
+        const uint key0 = is_raw ? kb * KT : (kb - n_raw_blk) * KT;
+        cm_s = qk_partial(w, kv, key0);
+        coopMatStore(cm_s, s_tile[b], w * (RB * KT), KT,
+                     gl_CooperativeMatrixLayoutRowMajor);
+        memoryBarrierShared();
+        barrier();
+        float a0 = 0.0f, a1 = 0.0f;
+        for (uint w2 = 0u; w2 < 4u; w2++) {
+            a0 += s_tile[b][w2 * (RB * KT) + row * KT + c0];
+            a1 += s_tile[b][w2 * (RB * KT) + row * KT + c0 + 1u];
+        }
+        float s0 = a0 * pc.scale, s1 = a1 * pc.scale;
+        eff_pair(kb, n_raw_blk, c0, is_raw, row_ok, use_topk, use_cmask,
+                 raw_any, raw_lo, raw_hi, comp_hi, ids, qrow, id_base,
+                 tk_cur0, tk_cur1, s0, s1);
+        mx0 = max(mx0, s0);
+        mx1 = max(mx1, s1);
+    }
+    float m = red8_max(max(mx0, mx1));
+    const float sink = pc.sinks.v[head];
+    m = max(m, sink);
+    /* pass 1's last s_tile read and pass 2's first s_tile store hit the
+     * same buffer when nblk is odd; the pass-2 store must not overtake
+     * another wave's pass-1 read. */
+    memoryBarrierShared();
+    barrier();
+
+    /* ---- init O accumulators ---- */
+    tk_cur0 = 0u; tk_cur1 = 0u;
+    for (uint j = 0u; j < 8u; j++)
+        cm_o[j] = coopmat<float, gl_ScopeSubgroup, 16, 16,
+                          gl_MatrixUseAccumulator>(0.0f);
+    float l_acc = 0.0f;
+
+    /* ---- pass 2: probabilities + PV ---- */
+    #pragma unroll 1
+    for (uint i = 0u; i < nblk; i++) {
+        const uint b = i & 1u;
+        const bool is_raw = i < raw_active - raw_first;
+        const uint kb = is_raw ? (raw_first + i) : (n_raw_blk + (i - (raw_active - raw_first)));
+        Bf16 kv = is_raw ? raw16 : pc.comp;
+        const uint key0 = is_raw ? kb * KT : (kb - n_raw_blk) * KT;
+        cm_s = qk_partial(w, kv, key0);
+        coopMatStore(cm_s, s_tile[b], w * (RB * KT), KT,
+                     gl_CooperativeMatrixLayoutRowMajor);
+        memoryBarrierShared();
+        barrier();
+        float a0 = 0.0f, a1 = 0.0f;
+        for (uint w2 = 0u; w2 < 4u; w2++) {
+            a0 += s_tile[b][w2 * (RB * KT) + row * KT + c0];
+            a1 += s_tile[b][w2 * (RB * KT) + row * KT + c0 + 1u];
+        }
+        float s0 = a0 * pc.scale, s1 = a1 * pc.scale;
+        eff_pair(kb, n_raw_blk, c0, is_raw, row_ok, use_topk, use_cmask,
+                 raw_any, raw_lo, raw_hi, comp_hi, ids, qrow, id_base,
+                 tk_cur0, tk_cur1, s0, s1);
+        /* A fully masked key must contribute nothing even when m equals
+         * the masked sentinel (sink <= sentinel): exp(0) would be 1. */
+        const float p0 = s0 > -1.0e30f ? exp(s0 - m) : 0.0f;
+        const float p1 = s1 > -1.0e30f ? exp(s1 - m) : 0.0f;
+        p_tile[b][row * KT + c0] = float16_t(p0);
+        p_tile[b][row * KT + c0 + 1u] = float16_t(p1);
+        l_acc += p0 + p1;
+        memoryBarrierShared();
+        barrier();
+        for (uint j = 0u; j < DW / 16u; j++) {
+            coopMatLoad(cm_a, p_tile[b], 0u, KT,
+                        gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(cm_b, kv.v, key0 * HD + w * DW + j * 16u, HD,
+                        gl_CooperativeMatrixLayoutRowMajor);
+            cm_o[j] = coopMatMulAdd(cm_a, cm_b, cm_o[j]);
+        }
+    }
+
+    /* ---- normalize + store ---- */
+    const float ls = red8_add(l_acc) + exp(sink - m);
+    if (cg == 0u) row_inv[row] = ls == 0.0f ? 0.0f : 1.0f / ls;
+    memoryBarrierShared();
+    barrier();
+    for (uint j = 0u; j < DW / 16u; j++) {
+        coopMatStore(cm_o[j], s_tile[0], w * (RB * KT), KT,
+                     gl_CooperativeMatrixLayoutRowMajor);
+        memoryBarrierShared();
+        barrier();
+        for (uint e = l; e < RB * KT; e += 32u) {
+            const uint r = e / KT;
+            const uint c = e - r * KT;
+            const uint qr = q0 + r;
+            if (qr < pc.n_q)
+                pc.dst.v[(qr * pc.n_head + head) * HD + w * DW + j * 16u + c] =
+                    s_tile[0][w * (RB * KT) + e] * row_inv[r];
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+}

@@ -1,0 +1,77 @@
+// vk_checksum_f32.comp — deterministic in-stream checksum for a F32 vector.
+//
+// AUDIT-2026-09-13 Etapa 2: the first-divergence hunt needs GPU checksums
+// ordered in the command stream, not host readbacks that change the timing
+// and mask the race.  One workgroup of 256 threads splits the vector into
+// contiguous chunks, each thread folds its chunk with FNV-1a over the raw
+// float bits and accumulates sum/sum-of-squares; the per-thread values are
+// combined (XOR for the hash, add for the sums) and written to one slot.
+// The checksum is deterministic and independent of the dispatch order
+// because the combination is commutative.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+struct checksum {
+    uint64_t fnv;
+    float sum;
+    float sumsq;
+};
+
+layout(buffer_reference, std430) readonly buffer RefF32 {
+    float data[];
+};
+layout(buffer_reference, std430) buffer RefOut {
+    checksum data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefF32 x;
+    RefOut dst;
+    uint n;
+    uint slot;
+    uint seed;
+    uint pad;
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+shared uint64_t s_fnv[256];
+shared float s_sum[256];
+shared float s_sumsq[256];
+
+void main() {
+    const uint tid = gl_GlobalInvocationID.x;
+    if (tid >= 256u) return;
+    const uint begin = (pc.n * tid) / 256u;
+    const uint end = (pc.n * (tid + 1u)) / 256u;
+
+    uint64_t h = 1469598103934665603ul ^
+                 (uint64_t(pc.seed) * 1099511628211ul);
+    float s = 0.0f, ss = 0.0f;
+    for (uint i = begin; i < end; i++) {
+        const float v = pc.x.data[i];
+        const uint bits = floatBitsToUint(v);
+        h ^= bits;
+        h *= 1099511628211ul;
+        s += v;
+        ss += v * v;
+    }
+    s_fnv[tid] = h;
+    s_sum[tid] = s;
+    s_sumsq[tid] = ss;
+    barrier();
+    for (uint step = 128u; step > 0u; step >>= 1u) {
+        if (tid < step) {
+            s_fnv[tid] ^= s_fnv[tid + step];
+            s_sum[tid] += s_sum[tid + step];
+            s_sumsq[tid] += s_sumsq[tid + step];
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        pc.dst.data[pc.slot].fnv = s_fnv[0];
+        pc.dst.data[pc.slot].sum = s_sum[0];
+        pc.dst.data[pc.slot].sumsq = s_sumsq[0];
+    }
+}

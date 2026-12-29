@@ -1,0 +1,54 @@
+// Qwen PLE score, sigmoid gate, and value broadcast.
+// key/query are [n_hc][n_embd], value is [n_embd], gated is [n_hc][n_embd].
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float data[]; };
+layout(buffer_reference, std430) buffer RefF32W { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 key;
+    RefF32 query;
+    RefF32 value;
+    RefF32W gated;
+    RefF32W inject;
+    uint n_embd;
+    uint n_hc;
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+shared float partial[256];
+shared float gate_value;
+
+float sigmoid(float x) {
+    if (x >= 0.0f) return 1.0f / (1.0f + exp(-x));
+    const float e = exp(x);
+    return e / (1.0f + e);
+}
+
+void main() {
+    const uint stream = gl_WorkGroupID.x;
+    const uint lane = gl_LocalInvocationID.x;
+    if (stream >= pc.n_hc) return;
+    const uint base = stream * pc.n_embd;
+    float sum = 0.0f;
+    for (uint d = lane; d < pc.n_embd; d += 256u)
+        sum += pc.key.data[base + d] * pc.query.data[base + d];
+    partial[lane] = sum;
+    barrier();
+    for (uint stride = 128u; stride != 0u; stride >>= 1u) {
+        if (lane < stride) partial[lane] += partial[lane + stride];
+        barrier();
+    }
+    if (lane == 0u) {
+        const float score = partial[0] / sqrt(float(pc.n_embd));
+        const float mag = sqrt(max(abs(score), 1.0e-6f));
+        const float signed_mag = score > 0.0f ? mag :
+            (score < 0.0f ? -mag : 0.0f);
+        gate_value = sigmoid(signed_mag);
+        pc.inject.data[stream] = gate_value;
+    }
+    barrier();
+    for (uint d = lane; d < pc.n_embd; d += 256u)
+        pc.gated.data[base + d] = pc.value.data[d] * gate_value;
+}

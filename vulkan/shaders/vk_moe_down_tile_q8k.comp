@@ -1,0 +1,267 @@
+// vk_moe_down_tile_q8k.comp — routed Q2_K down projection with the
+// expert-major token tiles built by vk_moe_tile_build.comp (TILE_M=4) and
+// Q8_K mid activations.
+//
+// Why: vk_moe_sum6_q8k decodes the Q2_K weight row once per (token, slot)
+// entry.  This kernel keeps the same per-entry integer-dot math but decodes
+// each (row, 256-block) once per TILE_M entries of the same expert, writing
+// one fp32 partial per entry.  A second, deterministic dispatch
+// (vk_moe_sum6_rowlist.comp mode 1) sums the <=6 slot partials of each
+// token IN SLOT ORDER and adds the shared-expert addend.
+//
+// Numeric contract: each partial is exactly the per-entry accumulation of
+// vk_moe_sum6_q8k (same lane -> (ix, iq, ir, is) mapping, same Q2_K block
+// decode, same subgroupClusteredAdd(8) + subgroupAdd(32) order), so the
+// only difference vs the un-split kernel is when the final float reduction
+// happens: per entry then slot-order sum, instead of one reduction over
+// all slots.  Documented drift is measured against the un-split kernel and
+// the CPU oracle (M14); the integer quantization contract is unchanged.
+//
+// Grid: (ceil(out_dim/(NR0*NSG)), ntiles); 64 threads = 2 wave32.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_NV_explicit_typecast : require
+
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefU8 { uint8_t v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+#define Q8K_BLOCK 292u
+#define Q8K_QS    4u
+#define TILE_M    4u
+
+/* 96 B push constants. MUST match down_tile_args_t in ds4_vulkan.c. */
+layout(push_constant, std430) uniform PC {
+    uint64_t down_base;   // device address VALUE of the first owned expert
+    uint64_t midq_addr;   // Q8_K mid blocks base address
+    RefF32W dst_slots;    // f32 [n_pairs][out_dim] per-entry partials
+    RefU32 entries;       // u32x4 [n_entries] {token, slot, expo, wbits}
+    RefU32 offsets;       // u32 [n_owned+1]
+    RefU32 tile_expert;   // u32 [ntiles] local owned expert id
+    RefU32 tile_entry0;   // u32 [ntiles] first entry of the tile
+    RefU32 tile_count;    // u32 [1] real tile count
+    uint ne00;            // expert_mid_dim (2048)
+    uint ne0;             // out_dim (4096)
+    uint nb01;            // down row bytes (84 * ne00/256)
+    uint nb02;            // down expert bytes (expert stride)
+    uint mid_row_bytes;   // Q8_K bytes per slot row ((ne00/256)*292)
+    uint mid_token_bytes; // Q8_K bytes per token (n_expert * mid_row_bytes)
+    uint n_tokens;
+    uint n_expert;
+} pc;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+/* Byte j of the 8-byte Q2_K scales window (u32 pair) — rank 12: reads 4
+ * scale bytes with 2 u32 loads instead of 4 u8 scalar loads. */
+uint sc_byte(uint w0, uint w1, uint j) {
+    return j < 4u ? ((w0 >> (8u * j)) & 0xffu)
+                  : ((w1 >> (8u * (j - 4u))) & 0xffu);
+}
+
+void main() {
+    const uint tile_id = gl_WorkGroupID.y;
+    if (tile_id >= pc.tile_count.v[0]) return;
+    const uint r0 = gl_WorkGroupID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sg = gl_SubgroupID;
+
+    const uint NSG = 2u;
+    const uint NR0 = 8u;
+    const uint first_row = (r0 * NSG + sg) * NR0;
+
+    const uint expo = pc.tile_expert.v[tile_id];
+    const uint e0 = pc.tile_entry0.v[tile_id];
+    const uint e1 = pc.offsets.v[expo + 1u];
+    const uint m = min(TILE_M, e1 - e0);
+
+    uint tok[TILE_M];
+    uint slot[TILE_M];
+    #pragma unroll
+    for (uint t = 0u; t < TILE_M; t++) {
+        tok[t] = 0u; slot[t] = 0u;
+        if (t < m) {
+            tok[t] = pc.entries.v[(e0 + t) * 4u + 0u];
+            slot[t] = pc.entries.v[(e0 + t) * 4u + 1u];
+        }
+    }
+
+    const uint nb = pc.ne00 / 256u;         /* Q2_K blocks per row */
+    const uint mid_q8_row = pc.mid_row_bytes;
+    const uint mid_q8_tok = pc.mid_token_bytes;
+
+    /* Same lane -> (cluster, group) mapping as vk_moe_sum6_q8k: cluster
+     * ix owns blocks ix, ix+4, ...; within the 8-lane cluster the Q2_K
+     * scale/qs offsets follow (iq, ir, is). */
+    const uint ix = lane / 8u;
+    const uint it = lane % 8u;
+    const uint iq = it / 4u;
+    const uint ir = it % 4u;
+    const uint is = (8u * ir) / 16u;
+
+    const uint64_t dbase = pc.down_base + uint64_t(expo) * pc.nb02 +
+                           (uint64_t)first_row * pc.nb01;
+
+    RefU32 midq = RefU32(pc.midq_addr);
+
+    float sumf[TILE_M][NR0];
+    #pragma unroll
+    for (uint t = 0u; t < TILE_M; t++)
+        for (uint r = 0u; r < NR0; r++) sumf[t][r] = 0.0f;
+
+    for (uint ib = ix; ib < nb; ib += 4u) {
+        const uint64_t dblk = dbase + uint64_t(ib) * 84u;
+        const uint qs_off = 16u * iq + 4u * ir;
+
+        /* activation block per tile entry (shared across the NR0 rows) */
+        uint xa[TILE_M][4], xb[TILE_M][4];
+        float xd[TILE_M];
+        #pragma unroll
+        for (uint t = 0u; t < TILE_M; t++) {
+            xd[t] = 0.0f;
+            #pragma unroll
+            for (uint k = 0u; k < 4u; ++k) { xa[t][k] = 0u; xb[t][k] = 0u; }
+            if (t < m) {
+                const uint64_t blk = uint64_t(tok[t]) * mid_q8_tok +
+                                     uint64_t(slot[t]) * mid_q8_row +
+                                     uint64_t(ib) * Q8K_BLOCK;
+                xd[t] = uintBitsToFloat(midq.v[uint(blk >> 2ul)]);
+                const uint qbase = uint((blk + Q8K_QS) >> 2ul) +
+                                   (32u * iq + 2u * ir);
+                uint ch[4][2];
+                #pragma unroll
+                for (uint k = 0u; k < 4u; ++k) {
+                    ch[k][0] = midq.v[qbase + 8u * k + 0u];
+                    ch[k][1] = midq.v[qbase + 8u * k + 1u];
+                }
+                #pragma unroll
+                for (uint k = 0u; k < 4u; ++k) {
+                    const uint u0 = ch[k][0], u1 = ch[k][1];
+                    xa[t][k] = (u0 & 0x000000ffu) |
+                               (((u0 >> 16u) & 0xffu) << 8u) |
+                               ((u1 & 0xffu) << 16u) |
+                               (((u1 >> 16u) & 0xffu) << 24u);
+                    xb[t][k] = ((u0 >> 8u) & 0xffu) |
+                               (((u0 >> 24u) & 0xffu) << 8u) |
+                               (((u1 >> 8u) & 0xffu) << 16u) |
+                               (((u1 >> 24u) & 0xffu) << 24u);
+                }
+            }
+        }
+
+        for (uint row = 0u; row < NR0; row++) {
+            const uint64_t rbase = dblk + (uint64_t)row * pc.nb01;
+            if (first_row + row < pc.ne0) {
+                /* Rank 12: wider loads.  The 4 qs u16 are 8 contiguous
+                 * bytes at a 4-aligned offset (Q2_K block = 84 B, qs at
+                 * +16); the 4 scale bytes live in the 8-byte window at
+                 * +8*iq; d/dmin are two f16 at +80.  Same bytes -> the
+                 * integer dot and the affine correction are bit-exact. */
+                const uint qw0 = RefU32(rbase + 16u + 2u * qs_off).v[0];
+                const uint qw1 = RefU32(rbase + 20u + 2u * qs_off).v[0];
+                uint q[4];
+                q[0] = qw0 & 0xffffu;
+                q[1] = qw0 >> 16u;
+                q[2] = qw1 & 0xffffu;
+                q[3] = qw1 >> 16u;
+
+                uint pa[4], pb[4];
+                #pragma unroll
+                for (uint k = 0u; k < 4u; ++k) {
+                    pa[k] = 0u; pb[k] = 0u;
+                    #pragma unroll
+                    for (uint i = 0u; i < 4u; ++i) {
+                        pa[k] |= ((q[i] >> (2u * k)) & 3u) << (8u * i);
+                        pb[k] |= ((q[i] >> (8u + 2u * k)) & 3u) << (8u * i);
+                    }
+                }
+
+                /* per-entry integer dot + affine correction (same order as
+                 * the un-split kernel) */
+                int acc[TILE_M][4];
+                int qys[TILE_M][4];
+                #pragma unroll
+                for (uint t = 0u; t < TILE_M; t++)
+                    #pragma unroll
+                    for (uint k = 0u; k < 4u; ++k) { acc[t][k] = 0; qys[t][k] = 0; }
+                #pragma unroll
+                for (uint t = 0u; t < TILE_M; t++) {
+                    if (t < m) {
+                        #pragma unroll
+                        for (uint k = 0u; k < 4u; ++k) {
+                            acc[t][k] = dotPacked4x8EXT(int(pa[k]), int(xa[t][k])) +
+                                        dotPacked4x8EXT(int(pb[k]), int(xb[t][k]));
+                            qys[t][k] = dotPacked4x8EXT(0x01010101, int(xa[t][k])) +
+                                        dotPacked4x8EXT(0x01010101, int(xb[t][k]));
+                        }
+                    }
+                }
+
+                const uint scw0 = RefU32(rbase + 8u * iq).v[0];
+                const uint scw1 = RefU32(rbase + 8u * iq + 4u).v[0];
+                const uint sb0 = sc_byte(scw0, scw1, is + 0u);
+                const uint sb1 = sc_byte(scw0, scw1, is + 2u);
+                const uint sb2 = sc_byte(scw0, scw1, is + 4u);
+                const uint sb3 = sc_byte(scw0, scw1, is + 6u);
+                const float scv0 = float(sb0 & 0x0fu);
+                const float scv1 = float(sb1 & 0x0fu);
+                const float scv2 = float(sb2 & 0x0fu);
+                const float scv3 = float(sb3 & 0x0fu);
+                const float minv0 = float(sb0 & 0xf0u);
+                const float minv1 = float(sb1 & 0xf0u);
+                const float minv2 = float(sb2 & 0xf0u);
+                const float minv3 = float(sb3 & 0xf0u);
+                const uint dhw = RefU32(rbase + 80u).v[0];
+                const float dh_d = float(unpackFloat2x16(dhw).x);
+                const float dh_min = float(unpackFloat2x16(dhw).y);
+
+                #pragma unroll
+                for (uint t = 0u; t < TILE_M; t++) {
+                    if (t < m) {
+                        const float fsum = float(acc[t][0]) * scv0 +
+                                           float(acc[t][1]) * scv1 +
+                                           float(acc[t][2]) * scv2 +
+                                           float(acc[t][3]) * scv3;
+                        const float fmin = float(qys[t][0]) * minv0 +
+                                           float(qys[t][1]) * minv1 +
+                                           float(qys[t][2]) * minv2 +
+                                           float(qys[t][3]) * minv3;
+                        const float bs = subgroupClusteredAdd(fsum, 8u);
+                        const float bm = subgroupClusteredAdd(fmin, 8u);
+                        if (it == 0u) {
+                            /* mirror vk_moe_sum6_q8k: (xd*d)*bs -
+                             * (xd*dmin)*(1/16)*bm, same association. */
+                            const float dall = xd[t] * dh_d;
+                            const float dmin = xd[t] * dh_min * (1.0f / 16.0f);
+                            sumf[t][row] += dall * bs - dmin * bm;
+                        }
+                    }
+                }
+            }
+
+        }
+    }
+
+    #pragma unroll
+    for (uint t = 0u; t < TILE_M; t++) {
+        if (t >= m) continue;
+        const uint out_base = (e0 + t) * pc.ne0;
+        #pragma unroll
+        for (uint row = 0u; row < NR0; row++) {
+            if (first_row + row >= pc.ne0) continue;
+            const float s = subgroupAdd(sumf[t][row]);
+            if (lane == 0u)
+                pc.dst_slots.v[out_base + first_row + row] = s;
+        }
+    }
+}

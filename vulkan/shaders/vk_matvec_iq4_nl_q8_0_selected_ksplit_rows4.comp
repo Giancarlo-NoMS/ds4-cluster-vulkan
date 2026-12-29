@@ -1,0 +1,241 @@
+// EXPERIMENTAL / QUARANTINED: IQ4_NL x Q8_0 Wave32 K-split rows4.
+//
+// The production PACKED shader assigns one 8-lane cluster to each output row.
+// This experiment keeps Wave32/local32, the native 18-byte IQ4_NL layout, the
+// packed IQ4 LDS words, Q8_0 and integer dot, but changes the ownership of K:
+// each of the four 8-lane partitions owns a different block in a four-block
+// group.  Every lane has four row accumulators and consumes the same activation
+// fragment for all four output rows.  The final reductions are full-Wave32;
+// clusters are K partitions, never row partitions.
+//
+// The four-block group is double-buffered.  The next group's four independent
+// activation/weight streams are staged before the current group is consumed,
+// retaining one lookahead without introducing a deeper prefetch queue.
+//
+// Selection: DS4_QWEN_EXPERIMENTAL_IQ4_KSPLIT=1 (default OFF).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+struct block_iq4_nl { uint16_t d; uint8_t qs[16]; };
+struct block_q8_0 { uint16_t d; int8_t qs[32]; };
+
+layout(buffer_reference, std430) readonly buffer RefIQ4NL { block_iq4_nl blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefQ8_0 { block_q8_0 blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) buffer RefF32Out { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefIQ4NL w;
+    RefQ8_0 x;
+    RefU32 selected;
+    RefF32Out dst;
+    uint64_t expert_stride_blocks;
+    uint in_dim;
+    uint out_dim;
+    uint n_slots;
+    uint n_tokens;
+    uint n_total_experts;
+    RefU64 expert_bases;
+    uint use_expert_bases;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+const int kvalues_iq4nl[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113);
+
+// Four K partitions, each with one Q8_0 block, are resident in a ping-pong
+// slot.  The activation is still the production scalar/int LDS view; only its
+// ownership changes.  IQ4 qs stays in the promoted packed two-byte-per-word
+// representation.
+shared int sx_q[2][4][32];
+shared uint sx_d[2][4];
+shared uint s_expert;
+shared uint sw_qpack[2][4][4][8];
+shared uint sw_d[2][4][4];
+
+float f16_bits(uint16_t bits) { return unpackFloat2x16(uint(bits)).x; }
+
+uint make_qpack(uint qpair0, uint qpair1, uint nibble_shift) {
+    uint qpack = 0u;
+    for (uint k = 0u; k < 4u; k++) {
+        const uint qword = k < 2u ? qpair0 : qpair1;
+        const uint qbyte = (qword >> (8u * (k & 1u))) & 255u;
+        const uint qindex = (qbyte >> nibble_shift) & 15u;
+        qpack |= (uint(kvalues_iq4nl[qindex]) & 255u) << (8u * k);
+    }
+    return qpack;
+}
+
+void stage_weight(uint slot, uint part, uint row_index, uint row,
+                  uint block, uint blocks_per_row, uint expert,
+                  bool row_valid, bool expert_valid) {
+    uint q0 = 0u;
+    uint q1 = 0u;
+    uint wd = 0u;
+    const bool valid = row_valid && expert_valid && block < blocks_per_row;
+    if (valid) {
+        const uint row_block = row * blocks_per_row + block;
+        if (pc.use_expert_bases != 0u) {
+            const uint64_t addr = pc.expert_bases.v[expert] +
+                uint64_t(row_block) * 18ul;
+            RefIQ4NL rb = RefIQ4NL(addr);
+            if (gl_SubgroupInvocationID % 8u == 0u)
+                wd = uint(rb.blocks[0].d);
+            q0 = uint(rb.blocks[0].qs[(gl_SubgroupInvocationID & 7u) * 2u]);
+            q1 = uint(rb.blocks[0].qs[(gl_SubgroupInvocationID & 7u) * 2u + 1u]);
+        } else {
+            const uint block_index = expert * uint(pc.expert_stride_blocks) +
+                                     row_block;
+            if (gl_SubgroupInvocationID % 8u == 0u)
+                wd = uint(pc.w.blocks[block_index].d);
+            q0 = uint(pc.w.blocks[block_index].qs[
+                (gl_SubgroupInvocationID & 7u) * 2u]);
+            q1 = uint(pc.w.blocks[block_index].qs[
+                (gl_SubgroupInvocationID & 7u) * 2u + 1u]);
+        }
+    }
+    const uint sublane = gl_SubgroupInvocationID & 7u;
+    if (sublane == 0u)
+        sw_d[slot][part][row_index] = wd;
+    sw_qpack[slot][part][row_index][sublane] =
+        (q0 & 255u) | ((q1 & 255u) << 8u);
+}
+
+void stage_block(uint slot, uint part, uint block, uint blocks_per_row,
+                 uint x_block, uint row0, uint expert,
+                 bool token_valid, bool expert_valid) {
+    const uint sublane = gl_SubgroupInvocationID & 7u;
+    uint x0 = 0u;
+    uint x1 = 0u;
+    uint x2 = 0u;
+    uint x3 = 0u;
+    const bool block_valid = token_valid && block < blocks_per_row;
+    if (block_valid) {
+        const uint xb = x_block + block;
+        x0 = uint(pc.x.blocks[xb].qs[sublane * 4u + 0u]);
+        x1 = uint(pc.x.blocks[xb].qs[sublane * 4u + 1u]);
+        x2 = uint(pc.x.blocks[xb].qs[sublane * 4u + 2u]);
+        x3 = uint(pc.x.blocks[xb].qs[sublane * 4u + 3u]);
+        if (sublane == 0u)
+            sx_d[slot][part] = uint(pc.x.blocks[xb].d);
+    } else if (sublane == 0u) {
+        sx_d[slot][part] = 0u;
+    }
+    sx_q[slot][part][sublane * 4u + 0u] = int(x0);
+    sx_q[slot][part][sublane * 4u + 1u] = int(x1);
+    sx_q[slot][part][sublane * 4u + 2u] = int(x2);
+    sx_q[slot][part][sublane * 4u + 3u] = int(x3);
+
+    stage_weight(slot, part, 0u, row0 + 0u, block, blocks_per_row,
+                 expert, row0 + 0u < pc.out_dim, expert_valid);
+    stage_weight(slot, part, 1u, row0 + 1u, block, blocks_per_row,
+                 expert, row0 + 1u < pc.out_dim, expert_valid);
+    stage_weight(slot, part, 2u, row0 + 2u, block, blocks_per_row,
+                 expert, row0 + 2u < pc.out_dim, expert_valid);
+    stage_weight(slot, part, 3u, row0 + 3u, block, blocks_per_row,
+                 expert, row0 + 3u < pc.out_dim, expert_valid);
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint part = lane >> 3u;       // K partition, not an output row
+    const uint sublane = lane & 7u;     // four values in one Q8/IQ4 dot
+    const uint row0 = gl_WorkGroupID.x * 4u;
+    const uint flat_id = gl_WorkGroupID.y;
+    const bool token_valid = flat_id < pc.n_tokens * pc.n_slots;
+    const uint blocks_per_row = pc.in_dim / 32u;
+    const uint x_block = flat_id * blocks_per_row;
+
+    if (lane == 0u)
+        s_expert = token_valid ? pc.selected.v[flat_id] : 0u;
+    barrier();
+    const uint expert = s_expert;
+    const bool expert_valid = expert < pc.n_total_experts;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float acc3 = 0.0f;
+    const uint group_count = (blocks_per_row + 3u) / 4u;
+
+    if (group_count != 0u) {
+        // Prime the first four-way K group.  Every partition stages a distinct
+        // block, while all four rows use the same activation fragment.
+        stage_block(0u, part, part, blocks_per_row, x_block, row0,
+                    expert, token_valid, expert_valid);
+        barrier();
+
+        for (uint group = 0u; group < group_count; group++) {
+            const uint cur = group & 1u;
+            const uint next = cur ^ 1u;
+            const bool have_next = group + 1u < group_count;
+
+            // One group lookahead: four independent K blocks and four row
+            // weight streams are issued/staged before current-group consume.
+            if (have_next)
+                stage_block(next, part, (group + 1u) * 4u + part,
+                            blocks_per_row, x_block, row0, expert,
+                            token_valid, expert_valid);
+
+            const uint pair = (sublane & 3u) * 2u;
+            const uint nibble_shift = (sublane >> 2u) * 4u;
+            const uint value0 = sublane * 4u;
+            const uint xbits =
+                (uint(sx_q[cur][part][value0 + 0u]) & 255u) |
+                ((uint(sx_q[cur][part][value0 + 1u]) & 255u) << 8u) |
+                ((uint(sx_q[cur][part][value0 + 2u]) & 255u) << 16u) |
+                ((uint(sx_q[cur][part][value0 + 3u]) & 255u) << 24u);
+            const float xd = f16_bits(uint16_t(sx_d[cur][part]));
+
+            const uint qpair00 = sw_qpack[cur][part][0u][pair + 0u];
+            const uint qpair01 = sw_qpack[cur][part][0u][pair + 1u];
+            const uint qpair10 = sw_qpack[cur][part][1u][pair + 0u];
+            const uint qpair11 = sw_qpack[cur][part][1u][pair + 1u];
+            const uint qpair20 = sw_qpack[cur][part][2u][pair + 0u];
+            const uint qpair21 = sw_qpack[cur][part][2u][pair + 1u];
+            const uint qpair30 = sw_qpack[cur][part][3u][pair + 0u];
+            const uint qpair31 = sw_qpack[cur][part][3u][pair + 1u];
+            const int dot0 = dotPacked4x8EXT(
+                int(make_qpack(qpair00, qpair01, nibble_shift)), int(xbits));
+            const int dot1 = dotPacked4x8EXT(
+                int(make_qpack(qpair10, qpair11, nibble_shift)), int(xbits));
+            const int dot2 = dotPacked4x8EXT(
+                int(make_qpack(qpair20, qpair21, nibble_shift)), int(xbits));
+            const int dot3 = dotPacked4x8EXT(
+                int(make_qpack(qpair30, qpair31, nibble_shift)), int(xbits));
+            acc0 += xd * f16_bits(uint16_t(sw_d[cur][part][0u])) * float(dot0);
+            acc1 += xd * f16_bits(uint16_t(sw_d[cur][part][1u])) * float(dot1);
+            acc2 += xd * f16_bits(uint16_t(sw_d[cur][part][2u])) * float(dot2);
+            acc3 += xd * f16_bits(uint16_t(sw_d[cur][part][3u])) * float(dot3);
+
+            // Protect current reads before a later group reuses this slot.
+            barrier();
+        }
+    }
+
+    const float sum0 = subgroupAdd(acc0);
+    const float sum1 = subgroupAdd(acc1);
+    const float sum2 = subgroupAdd(acc2);
+    const float sum3 = subgroupAdd(acc3);
+    if (lane == 0u && token_valid && expert_valid) {
+        if (row0 + 0u < pc.out_dim)
+            pc.dst.data[flat_id * pc.out_dim + row0 + 0u] = sum0;
+        if (row0 + 1u < pc.out_dim)
+            pc.dst.data[flat_id * pc.out_dim + row0 + 1u] = sum1;
+        if (row0 + 2u < pc.out_dim)
+            pc.dst.data[flat_id * pc.out_dim + row0 + 2u] = sum2;
+        if (row0 + 3u < pc.out_dim)
+            pc.dst.data[flat_id * pc.out_dim + row0 + 3u] = sum3;
+    }
+}

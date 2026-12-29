@@ -1,0 +1,31 @@
+// Split the interleaved Qwen full-attention projection into Q and gate.
+// attn_q produces [head][q_dim][gate_dim] with q_dim == gate_dim.
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float data[]; };
+layout(buffer_reference, std430) buffer RefF32W { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 src;
+    RefF32W q;
+    RefF32W gate;
+    uint n_head;
+    uint head_dim;
+    uint n_tok;
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    const uint total = pc.n_head * pc.head_dim;
+    const uint token = gl_WorkGroupID.y;
+    if (i >= total || token >= pc.n_tok) return;
+    const uint head = i / pc.head_dim;
+    const uint d = i - head * pc.head_dim;
+    const uint src = token * 2u * total + head * 2u * pc.head_dim + d;
+    const uint dst = token * total + i;
+    pc.q.data[dst] = pc.src.data[src];
+    pc.gate.data[dst] = pc.src.data[src + pc.head_dim];
+}

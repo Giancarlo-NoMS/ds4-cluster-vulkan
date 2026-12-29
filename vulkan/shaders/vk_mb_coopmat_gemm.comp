@@ -1,0 +1,65 @@
+// vk_mb_coopmat_gemm.comp — rank 13: GEMM coopmat f16 nas shapes reais do
+// dense Q8 do DeepSeek (pesos Q8_0 dequantizados para f16 em load).
+//
+// Prova de viabilidade: mede o throughput em streaming (pesos e ativações
+// vêm da memória, não ficam hot em L1 como no probe M10).  A = pesos
+// [out][in] f16 row-major; B = ativações [n_tok][in] f16 row-major lidas
+// como coluna-major (B[k][n] = x[n][k]); C = saída f32 [n_tok][out]
+// row-major lida como coluna-major.
+//
+// Grid: (ceil(out/16), ceil(n_tok/16)); um wave por workgroup, K em passos
+// de 16 (um coopmat por passo).
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(buffer_reference, std430) readonly buffer RefF16 { float16_t v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    uint64_t a;      // f16 [out][in] row-major
+    uint64_t b;      // f16 [n_tok][in] row-major
+    uint64_t c;      // f32 [n_tok][out] row-major
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> cmA;
+coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> cmB[4];
+coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cmC[4];
+
+void main() {
+    const uint m0 = gl_WorkGroupID.x * 16u;
+    const uint n0 = gl_WorkGroupID.y * 64u;
+    if (m0 >= pc.out_dim || n0 >= pc.n_tok) return;
+    RefF16 a = RefF16(pc.a);
+    RefF16 b = RefF16(pc.b);
+    RefF32W c = RefF32W(pc.c);
+    #pragma unroll
+    for (uint j = 0u; j < 4u; j++)
+        cmC[j] = coopmat<float, gl_ScopeSubgroup, 16, 16,
+                         gl_MatrixUseAccumulator>(0.0f);
+    for (uint k = 0u; k < pc.in_dim; k += 16u) {
+        /* A (peso) carregada 1x por 64 tokens: corta a banda de peso 4x. */
+        coopMatLoad(cmA, a.v, m0 * pc.in_dim + k, pc.in_dim,
+                    gl_CooperativeMatrixLayoutRowMajor);
+        #pragma unroll
+        for (uint j = 0u; j < 4u; j++) {
+            coopMatLoad(cmB[j], b.v, (n0 + j * 16u) * pc.in_dim + k,
+                        pc.in_dim, gl_CooperativeMatrixLayoutColumnMajor);
+            cmC[j] = coopMatMulAdd(cmA, cmB[j], cmC[j]);
+        }
+    }
+    #pragma unroll
+    for (uint j = 0u; j < 4u; j++)
+        coopMatStore(cmC[j], c.v, (n0 + j * 16u) * pc.out_dim + m0,
+                     pc.out_dim, gl_CooperativeMatrixLayoutColumnMajor);
+}

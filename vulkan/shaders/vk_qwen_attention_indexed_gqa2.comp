@@ -1,0 +1,147 @@
+// vk_qwen_attention_indexed_gqa2.comp — quarantined Qwen4Exp GQA2 attention.
+//
+// One Wave32 workgroup handles two adjacent query heads that map to the same
+// KV head.  The selected-index, K-row and V-row loads are intentionally issued
+// once per slot and kept in private temporaries shared by the two independent
+// query-head calculations.  The score caches, softmax state and output
+// accumulators remain independent; this is exact GQA reuse, not approximation.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32  q;
+    RefF32  key_f32;
+    RefU32  key_f16;
+    RefF32  value_f32;
+    RefU32  value_f16;
+    RefU32  selected;
+    RefF32W dst;
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint n_selected;
+    uint key_type;       // 0 = F32, 1 = IEEE-F16, 2 = BF16
+    uint value_type;     // 0 = F32, 1 = IEEE-F16, 2 = BF16
+    float scale;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+// The selected cap is a production invariant.  Two independent arrays are
+// required: combining or aliasing score vectors would change softmax output.
+shared float score_cache0[2051];
+shared float score_cache1[2051];
+
+float load_packed(RefU32 p, uint index, uint type) {
+    const uint word = p.v[index >> 1u];
+    if (type == 2u)
+        return uintBitsToFloat((word >> ((index & 1u) * 16u)) << 16u);
+    const vec2 pair = unpackHalf2x16(word);
+    return (index & 1u) == 0u ? pair.x : pair.y;
+}
+
+float load_key(uint index) {
+    return pc.key_type != 0u ? load_packed(pc.key_f16, index, pc.key_type)
+                             : pc.key_f32.v[index];
+}
+
+float load_value(uint index) {
+    return pc.value_type != 0u ? load_packed(pc.value_f16, index, pc.value_type)
+                               : pc.value_f32.v[index];
+}
+
+void main() {
+    const uint pair = gl_WorkGroupID.x;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint head0 = pair * 2u;
+    const uint head1 = head0 + 1u;
+    if (head0 >= pc.n_head || head1 >= pc.n_head)
+        return;
+
+    const uint hd = pc.head_dim;
+    const uint values_per_lane = hd / 32u;
+    const uint qbase0 = head0 * hd;
+    const uint qbase1 = head1 * hd;
+    const uint kv_group = pc.n_head / pc.n_head_kv;
+    const uint kv_head = head0 / kv_group;
+
+    float qv0[8];
+    float qv1[8];
+    for (uint i = 0u; i < 8u; i++) {
+        qv0[i] = i < values_per_lane
+            ? pc.q.v[qbase0 + lane * 8u + i] : 0.0f;
+        qv1[i] = i < values_per_lane
+            ? pc.q.v[qbase1 + lane * 8u + i] : 0.0f;
+    }
+
+    float max_score0 = -3.402823466e+38f;
+    float max_score1 = -3.402823466e+38f;
+    for (uint slot = 0u; slot < pc.n_selected; slot++) {
+        // This selected index and K address are deliberately outside the two
+        // dot products.  kval is the single K load result consumed by both.
+        const uint cell = pc.selected.v[slot];
+        const uint kbase = (cell * pc.n_head_kv + kv_head) * hd;
+        float kval[8];
+        for (uint i = 0u; i < 8u; i++)
+            kval[i] = i < values_per_lane
+                ? load_key(kbase + lane * 8u + i) : 0.0f;
+
+        float dot0 = 0.0f;
+        float dot1 = 0.0f;
+        for (uint i = 0u; i < 8u; i++) {
+            if (i < values_per_lane) {
+                dot0 += qv0[i] * kval[i];
+                dot1 += qv1[i] * kval[i];
+            }
+        }
+        const float score0 = subgroupAdd(dot0) * pc.scale;
+        const float score1 = subgroupAdd(dot1) * pc.scale;
+        max_score0 = max(max_score0, score0);
+        max_score1 = max(max_score1, score1);
+        if (lane == 0u) {
+            score_cache0[slot] = score0;
+            score_cache1[slot] = score1;
+        }
+    }
+    max_score0 = subgroupMax(max_score0);
+    max_score1 = subgroupMax(max_score1);
+    barrier();
+
+    float total0 = 0.0f;
+    float total1 = 0.0f;
+    for (uint slot = 0u; slot < pc.n_selected; slot++) {
+        const float score0 = score_cache0[slot];
+        const float score1 = score_cache1[slot];
+        if (lane == 0u) {
+            total0 += exp(score0 - max_score0);
+            total1 += exp(score1 - max_score1);
+        }
+    }
+    total0 = subgroupAdd(total0);
+    total1 = subgroupAdd(total1);
+
+    for (uint i = 0u; i < 8u; i++) {
+        if (i >= values_per_lane) continue;
+        float value0 = 0.0f;
+        float value1 = 0.0f;
+        for (uint slot = 0u; slot < pc.n_selected; slot++) {
+            const uint cell = pc.selected.v[slot];
+            const uint vbase = (cell * pc.n_head_kv + kv_head) * hd;
+            const uint idx = vbase + lane * 8u + i;
+            // One scattered V load feeds both independent softmax outputs.
+            const float v = load_value(idx);
+            value0 += exp(score_cache0[slot] - max_score0) * v;
+            value1 += exp(score_cache1[slot] - max_score1) * v;
+        }
+        pc.dst.v[qbase0 + lane * 8u + i] =
+            total0 == 0.0f ? 0.0f : value0 / total0;
+        pc.dst.v[qbase1 + lane * 8u + i] =
+            total1 == 0.0f ? 0.0f : value1 / total1;
+    }
+}

@@ -1,0 +1,97 @@
+// vk_matvec_q8_0_kslice.comp — Q8_0 matvec over a k-window of each
+// weight row (TP-EP attention-output expand / shared-expert k-slices).
+//
+// Mirrors the Metal matmul_q8_0_kslice path (same kernel as the full
+// projection with ne00 bounding the k loop while nb01 keeps the full-row
+// stride): each output row reads only the owned k window
+// [k_off, k_off + k_cnt) of the weight row, and the first k_cnt elements
+// of the token's x row (host passes x + x_elem_off).
+//
+// Geometry: one wave (32 lanes) per (row, token): grid (out_dim,
+// n_tokens). Same lane mapping and reduction order as vk_matvec_q8_0.comp
+// (lane/4 = block group, lane%4 = 4-value slice, subgroupAdd), so results
+// are bit-identical to the full matvec on the same window. Scalar int8
+// loads only (the kslice runs in the TP decode/gate path, not the
+// bandwidth-critical bulk matmuls).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+struct block_q8_0 {
+    uint16_t d;      // f16 scale bits (2 bytes)
+    int8_t   qs[32]; // 32 int8 weights
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ8Blocks {
+    block_q8_0 blocks[];
+};
+
+layout(buffer_reference, std430) readonly buffer RefF32v4 {
+    vec4 data[];
+};
+
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefQ8Blocks w;        // weight base (row 0, k_off NOT applied here)
+    RefF32v4    x;        // x base (host already applied x_elem_off)
+    RefF32Out   dst;      // out base
+    uint ne00;            // k_cnt (loop bound, multiple of 32)
+    uint ne01;            // out_dim (rows)
+    uint n_tok;           // tokens in x / out
+    uint nb_full;         // blocks per FULL row (stride, full_in_dim/32)
+    uint k_off_blocks;    // k_off / 32 (block index of the window start)
+    uint x_stride;        // elements between token rows in x (full in_dim
+                          // for batch-of-rows, k_cnt for packed windows)
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint ix = lane / 4u;   // 0..7 block groups
+    const uint il = lane % 4u;   // 0..3 lanes within a group
+    const uint row = gl_WorkGroupID.x;
+    const uint tok = gl_WorkGroupID.y;
+
+    if (row >= pc.ne01 || tok >= pc.n_tok) return;
+
+    const uint nb = pc.ne00 / 32u;                  // window blocks
+    const uint wrow = row * pc.nb_full + pc.k_off_blocks; // block base
+    const uint xrow = tok * pc.x_stride;            // token window base
+
+    // vk_matvec_q8_0.comp lane mapping: four lanes (il=0..3) cover one
+    // 32-value block; each lane accumulates 8 values per block.
+    float sumf = 0.0f;
+    for (uint ib = ix; ib < nb; ib += 8u) {
+        const uint e0 = xrow + ib * 32u + il * 8u;   // element offset in x
+        const vec4 yl0 = pc.x.data[e0 / 4u];         // 128-bit loads
+        const vec4 yl1 = pc.x.data[e0 / 4u + 1u];
+
+        const int8_t q0 = pc.w.blocks[wrow + ib].qs[il * 8u + 0u];
+        const int8_t q1 = pc.w.blocks[wrow + ib].qs[il * 8u + 1u];
+        const int8_t q2 = pc.w.blocks[wrow + ib].qs[il * 8u + 2u];
+        const int8_t q3 = pc.w.blocks[wrow + ib].qs[il * 8u + 3u];
+        const int8_t q4 = pc.w.blocks[wrow + ib].qs[il * 8u + 4u];
+        const int8_t q5 = pc.w.blocks[wrow + ib].qs[il * 8u + 5u];
+        const int8_t q6 = pc.w.blocks[wrow + ib].qs[il * 8u + 6u];
+        const int8_t q7 = pc.w.blocks[wrow + ib].qs[il * 8u + 7u];
+
+        float sumq = float(q0) * yl0.x + float(q1) * yl0.y +
+                     float(q2) * yl0.z + float(q3) * yl0.w +
+                     float(q4) * yl1.x + float(q5) * yl1.y +
+                     float(q6) * yl1.z + float(q7) * yl1.w;
+
+        const float d = unpackFloat2x16(uint(pc.w.blocks[wrow + ib].d)).x;
+        sumf += sumq * d;
+    }
+
+    const float tot = subgroupAdd(sumf);
+    if (lane == 0u) pc.dst.data[tok * pc.ne01 + row] = tot;
+}

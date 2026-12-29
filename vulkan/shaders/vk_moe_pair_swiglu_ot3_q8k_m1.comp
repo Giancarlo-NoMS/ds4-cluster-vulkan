@@ -1,0 +1,203 @@
+// vk_moe_pair_swiglu_ot3_q8k_m1.comp — routed-expert IQ2_XXS gate/up pair
+// + SwiGLU for the M=1 decode, with Q8_K activations and integer
+// dotPacked4x8 arithmetic.  No token tiles (TILE_M is 1 by construction):
+// the prefill Q8_K path uses TILE_M=4/8 because the weight decode is
+// amortized over the tile; at M=1 those tiles waste 7/8 of the dot work,
+// so this file keeps the plain pair kernel's grid (row_groups, 1,
+// n_expert) and push-constant layout (112 B, the host reuses
+// pair_args_t with `x` carrying the Q8_K block base).
+//
+// Math = the Q8_K contract of the prefill path
+// (ds4_vec_dot_iq2_xxs_q8_K): per 256-block, each 32-group's signed-grid
+// dot is reduced in int32 inside the lane's 8-lane cluster
+// (subgroupClusteredAdd(8)), then scaled by f16(w.d) * x.d and by the
+// group scale (2*s+1) exactly like vk_moe_pair_swiglu_ot3_tile_q8k_t4.
+// Lane mapping: lane = 8*c + g with c in {0..3} owning block 4*k+c and g
+// in {0..7} owning the 32-group inside it.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_NV_explicit_typecast : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "iq2_tables.inc"
+
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefI32 { int v[]; };
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+/* 112 B — byte layout of ds4_vulkan.c pair_args_t (the host reuses it). */
+layout(push_constant, std430) uniform PC {
+    uint64_t gate_base; // device address VALUE of expert 0's gate rows
+    uint64_t up_base;   // device address VALUE of expert 0's up rows
+    RefU32 xq;          // Q8_K blocks [n_tokens][ne00/256], 292 B each
+    uint64_t x_raw;     // unused (layout parity)
+    RefF32W dst_gate;
+    RefF32W dst_up;
+    RefF32W dst_mid;
+    RefF32 weights;     // f32 [n_tokens][n_expert] route weights
+    RefI32 selected;    // i32 [n_tokens][n_expert] expert ids
+    uint ne00;          // expert_in_dim (4096)
+    uint ne0;           // expert_mid_dim (2048)
+    uint ne00_tok;      // unused here (layout parity)
+    uint nb01;          // gate row bytes (66 * ne00/256)
+    uint nb02;          // gate expert bytes (expert stride)
+    uint ne02;          // n_total_expert (id bounds)
+    float clamp;
+    uint n_expert;
+    int tp_base;    /* TP-EP: first owned expert id (0 when world<2) */
+    int tp_count;   /* TP-EP: owned expert count (0 = no split) */
+} pc;
+
+#define NR0 4u
+#define Q8K_BLOCK 292u
+#define Q8K_QS    4u
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+/* Pack 4 bytes of an IQ2 grid entry as signed int8, negated per mask bit. */
+uint iq2_pack_signed(uint gword, uint mask, uint bit_base) {
+    uint p = 0u;
+    for (uint k = 0u; k < 4u; ++k) {
+        int b = int((gword >> (8u * k)) & 255u);
+        if ((mask & (1u << (bit_base + k))) != 0u) b = -b;
+        p |= (uint(b) & 255u) << (8u * k);
+    }
+    return p;
+}
+
+void main() {
+    const uint slot = gl_WorkGroupID.z;
+    const uint r0 = gl_WorkGroupID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sg = gl_SubgroupID;
+    const uint first_row = (r0 * 2u + sg) * NR0;
+
+    /* token is always 0 (M=1): selected is [1][n_expert]. */
+    const int exp_id = pc.selected.v[slot];
+    if (exp_id < 0 || uint(exp_id) >= pc.ne02) return;
+    uint expo = uint(exp_id);
+    if (pc.tp_count > 0) {
+        if (expo < uint(pc.tp_base) ||
+            expo >= uint(pc.tp_base + pc.tp_count)) return;
+        expo -= uint(pc.tp_base);
+    }
+
+    const uint nb = pc.ne00 / 256u;   /* 256-blocks per row */
+    const uint c = lane >> 3u;        /* block cluster 0..3 */
+    const uint g = lane & 7u;         /* 32-group inside the block */
+
+    const uint64_t eoff = uint64_t(expo) * pc.nb02;
+    const uint64_t goff = pc.gate_base + eoff +
+                          (uint64_t)first_row * pc.nb01;
+    const uint64_t uoff = pc.up_base + eoff +
+                          (uint64_t)first_row * pc.nb01;
+
+    float sumg[NR0];
+    float sumu[NR0];
+    #pragma unroll
+    for (uint r = 0u; r < NR0; r++) { sumg[r] = 0.0f; sumu[r] = 0.0f; }
+
+    /* 4 blocks per iteration (one per c); nb is a multiple of 4. */
+    for (uint k = 0u; k < nb / 4u; ++k) {
+        const uint blk = 4u * k + c;
+
+        const uint64_t ab = uint64_t(blk) * Q8K_BLOCK;
+        const float xd = uintBitsToFloat(pc.xq.v[uint(ab >> 2ul)]);
+        const uint qbase = uint((ab + Q8K_QS) >> 2ul) + 8u * g;
+        uint xw[8];
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) xw[i] = pc.xq.v[qbase + i];
+
+        #pragma unroll
+        for (uint row = 0u; row < NR0; ++row) {
+            if (first_row + row >= pc.ne0) continue;
+            const uint64_t gb = goff + uint64_t(blk) * 66u +
+                                uint64_t(row) * pc.nb01;
+            const uint64_t ub = uoff + uint64_t(blk) * 66u +
+                                uint64_t(row) * pc.nb01;
+
+            RefU16 qg = RefU16(gb + 2u + 8u * g);
+            RefU16 qu = RefU16(ub + 2u + 8u * g);
+            RefU16 dg_ref = RefU16(gb);
+            RefU16 du_ref = RefU16(ub);
+
+            const uint auxg = uint(qg.v[2]) | (uint(qg.v[3]) << 16u);
+            const uint auxu = uint(qu.v[2]) | (uint(qu.v[3]) << 16u);
+            const float dwg = float(unpackFloat2x16(uint(dg_ref.v[0])).x);
+            const float dwu = float(unpackFloat2x16(uint(du_ref.v[0])).x);
+            const uint lsg = 2u * (auxg >> 28u) + 1u;
+            const uint lsu = 2u * (auxu >> 28u) + 1u;
+
+            const uint gg0 = uint(qg.v[0]);
+            const uint gg1 = uint(qg.v[1]);
+            const uint gu0 = uint(qu.v[0]);
+            const uint gu1 = uint(qu.v[1]);
+            uint gidx[4];
+            uint uidx[4];
+            gidx[0] = gg0 & 0xffu; gidx[1] = gg0 >> 8u;
+            gidx[2] = gg1 & 0xffu; gidx[3] = gg1 >> 8u;
+            uidx[0] = gu0 & 0xffu; uidx[1] = gu0 >> 8u;
+            uidx[2] = gu1 & 0xffu; uidx[3] = gu1 >> 8u;
+
+            int accg = 0;
+            int accu = 0;
+            #pragma unroll
+            for (uint l = 0u; l < 4u; ++l) {
+                const uint mg = IQ2S_KSIGNS[(auxg >> (7u * l)) & 127u];
+                const uint mu = IQ2S_KSIGNS[(auxu >> (7u * l)) & 127u];
+                const uint64_t gre = IQ2S_GRID[gidx[l]];
+                const uint64_t ure = IQ2S_GRID[uidx[l]];
+                const uint pg0 = iq2_pack_signed(uint(gre), mg, 0u);
+                const uint pg1 = iq2_pack_signed(uint(gre >> 32u), mg, 4u);
+                const uint pu0 = iq2_pack_signed(uint(ure), mu, 0u);
+                const uint pu1 = iq2_pack_signed(uint(ure >> 32u), mu, 4u);
+                accg += (dotPacked4x8EXT(int(pg0), int(xw[2u * l])) +
+                         dotPacked4x8EXT(int(pg1), int(xw[2u * l + 1u]))) *
+                        int(lsg);
+                accu += (dotPacked4x8EXT(int(pu0), int(xw[2u * l])) +
+                         dotPacked4x8EXT(int(pu1), int(xw[2u * l + 1u]))) *
+                        int(lsu);
+            }
+
+            const int bsg = subgroupClusteredAdd(accg, 8u);
+            const int bsu = subgroupClusteredAdd(accu, 8u);
+            if (g == 0u) {
+                sumg[row] += (dwg * xd) * float(bsg);
+                sumu[row] += (dwu * xd) * float(bsu);
+            }
+        }
+    }
+
+    const uint out_base = slot * pc.ne0;
+    #pragma unroll
+    for (uint row = 0u; row < NR0; ++row) {
+        if (first_row + row >= pc.ne0) continue;
+        const float gsum = subgroupAdd(sumg[row]);
+        const float usum = subgroupAdd(sumu[row]);
+        if (lane == 0u) {
+            pc.dst_gate.v[out_base + first_row + row] = gsum * 0.125f;
+            pc.dst_up.v[out_base + first_row + row] = usum * 0.125f;
+
+            float gv = gsum * 0.125f;
+            float uv = usum * 0.125f;
+            if (pc.clamp > 1.0e-6f) {
+                gv = min(gv, pc.clamp);
+                uv = clamp(uv, -pc.clamp, pc.clamp);
+            }
+            const float silu = gv / (1.0f + exp(-gv));
+            pc.dst_mid.v[out_base + first_row + row] =
+                silu * uv * pc.weights.v[slot];
+        }
+    }
+}

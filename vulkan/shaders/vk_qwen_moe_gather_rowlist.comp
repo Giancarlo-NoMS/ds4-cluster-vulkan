@@ -1,0 +1,90 @@
+// vk_qwen_moe_gather_rowlist.comp — Qwen routed-MoE expert-major list.
+//
+// Qwen4Exp has 512 experts, so this is deliberately separate from the
+// generic DS4F gather (which uses a 256-entry scan and signed route ids).
+// The selected tensor is u32 [token][slot] and all entries are valid router
+// results. Two ordered micro-dispatches are used:
+//   mode 0: count each expert, scan counts into offsets, reset cursors;
+//   mode 1: scatter u32x4 {token, slot, expert, 0} by expert and publish the
+//           original token/slot -> entry lookup for the down combine.
+//
+// A single 512-thread workgroup covers both the 512-entry scan and the
+// relatively small prefill routing list. The consumer launches an upper
+// bound of n_tokens*n_slots workgroups and early-outs using offsets[512].
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(buffer_reference, std430) readonly buffer RefU32In { uint v[]; };
+layout(buffer_reference, std430) buffer RefU32 { uint v[]; };
+
+/* 56 B push constants. MUST match qwen_moe_rl_gather_args_t. */
+layout(push_constant, std430) uniform PC {
+    RefU32In selected; /* u32 [n_tokens][n_slots] */
+    RefU32 counts;     /* u32 [n_owned] */
+    RefU32 offsets;    /* u32 [n_owned + 1] */
+    RefU32 entries;    /* u32 [n_entries][4] */
+    RefU32 entry_of;   /* u32 [n_tokens*n_slots] */
+    uint n_tokens;
+    uint n_slots;
+    uint n_owned;      /* Qwen full model: 512 */
+    uint mode;         /* 0 = count+scan, 1 = scatter */
+} pc;
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+shared uint sh[512];
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint n_pairs = pc.n_tokens * pc.n_slots;
+
+    if (pc.mode == 0u) {
+        /* Reset in-device so this phase stays inside the caller's command
+         * sequence; host-side vkCmdFillBuffer would force a submit at every
+         * layer. */
+        if (t < pc.n_owned) pc.counts.v[t] = 0u;
+        for (uint i = t; i < n_pairs; i += 512u)
+            pc.entry_of.v[i] = 0xFFFFFFFFu;
+        memoryBarrierBuffer();
+        barrier();
+        /* Count selected experts. Invalid ids are reserved for defensive
+         * compatibility with partially-filled router buffers. */
+        for (uint i = t; i < n_pairs; i += 512u) {
+            const uint e = pc.selected.v[i];
+            if (e < pc.n_owned) atomicAdd(pc.counts.v[e], 1u);
+        }
+        memoryBarrierBuffer();
+        barrier();
+
+        sh[t] = t < pc.n_owned ? pc.counts.v[t] : 0u;
+        barrier();
+        /* Inclusive Hillis-Steele scan; offsets are exclusive below. */
+        for (uint step = 1u; step < 512u; step <<= 1u) {
+            const uint add = t >= step ? sh[t - step] : 0u;
+            barrier();
+            sh[t] += add;
+            barrier();
+        }
+        if (t < pc.n_owned)
+            pc.offsets.v[t] = t == 0u ? 0u : sh[t - 1u];
+        /* There is no invocation 512; thread zero publishes the final
+         * inclusive element after the scan barriers. */
+        if (t == 0u) pc.offsets.v[pc.n_owned] = sh[511u];
+        if (t < pc.n_owned) pc.counts.v[t] = 0u;
+    } else {
+        for (uint i = t; i < n_pairs; i += 512u) {
+            const uint e = pc.selected.v[i];
+            if (e >= pc.n_owned) continue;
+            const uint idx = pc.offsets.v[e] + atomicAdd(pc.counts.v[e], 1u);
+            const uint base = idx * 4u;
+            pc.entries.v[base + 0u] = i / pc.n_slots;
+            pc.entries.v[base + 1u] = i % pc.n_slots;
+            pc.entries.v[base + 2u] = e;
+            pc.entries.v[base + 3u] = 0u;
+            pc.entry_of.v[i] = idx;
+        }
+    }
+}

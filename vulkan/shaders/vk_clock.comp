@@ -1,0 +1,32 @@
+// vk_clock.comp — clockARB() calibration: loop reading the shader clock
+// into an accumulator (keeps the loop alive), record start/end + count.
+#version 460
+#extension GL_ARB_shader_clock : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) buffer ResBuf { uint64_t v[]; };
+
+layout(push_constant, std430) uniform PC {
+    ResBuf res;    // [0]=clock delta, [1]=loop count, [2]=start, [3]=end
+    uint64_t iters; // loop bound
+} pc;
+
+layout(local_size_x = 1) in;
+
+void main() {
+    const uint64_t t0 = clockARB();
+    uint64_t acc = 0u;
+    uint64_t i = 0u;
+    /* ~1-2 s of clock reads at the real shader rate */
+    while (i < pc.iters) {
+        acc += clockARB();
+        i++;
+        if (acc == 0xFFFFFFFFFFFFFFFFul) acc = 1u; /* keep it dependent */
+    }
+    const uint64_t t1 = clockARB();
+    pc.res.v[0] = t1 - t0;
+    pc.res.v[1] = i;
+    pc.res.v[2] = t0;
+    pc.res.v[3] = t1;
+}

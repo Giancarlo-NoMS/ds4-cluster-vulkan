@@ -1,0 +1,42 @@
+// vk_gather_rows_f32.comp — gather f32 rows by id into a compact buffer.
+//
+// Campanha 5b (2026-09-28): o decode com seleção indexada chama o kernel de
+// atenção de PREFILL com n_q=1 (1 WG por head, 64 WGs) — medido 1,59 ms por
+// chamada (21 camadas = 33,4 ms/token em 8K/32K).  Este gather compacta as
+// linhas comprimidas selecionadas (ids já ordenados ascendentes) para um
+// scratch contíguo, e o decode usa o caminho rápido flash_attn_split_mh
+// (raw + comp compactado), com a mesma ordem de leitura.
+//
+//   dst[r][d] = src[ids[r]][d]   (f32, head_dim = row_len)
+//
+// Grid: (n_rows, 1), 128 threads por linha.
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32  src;            // f32 [n_src][row_len]
+    RefU32  ids;            // i32 [n_rows] (visto como u32: evita o cast int->uint)
+    RefF32W dst;            // f32 [n_rows][row_len]
+    uint n_rows;
+    uint row_len;
+    uint src_row_stride;    // elementos por linha da fonte (>= row_len)
+    uint pad;
+} pc;
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint r = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    if (r >= pc.n_rows) return;
+    const uint id = pc.ids.v[r];
+    if ((id & 0x80000000u) != 0u) return;   /* id negativo: linha invalida */
+    const uint src_base = id * pc.src_row_stride;
+    const uint dst_base = r * pc.row_len;
+    for (uint i = tid; i < pc.row_len; i += 128u)
+        pc.dst.v[dst_base + i] = pc.src.v[src_base + i];
+}

@@ -1,0 +1,92 @@
+// vk_matvec_f16_smalln.comp — f16 GEMM for DSpark-sized batches.
+//
+// This is the 2-row x 8-token counterpart of vk_matvec_f16_tiled.comp.
+// It avoids streaming each f16 weight row once per speculative token without
+// paying the 64-accumulator register footprint of the 32-token prefill tile.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t data[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t data[]; };
+layout(buffer_reference, std430) readonly buffer RefF32 { vec4 data[]; };
+layout(buffer_reference, std430) buffer RefF32W { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefU64 w64;
+    RefU16 w16;
+    RefF32 x;
+    RefF32W dst;
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+vec4 f16x4_to_f32(uint64_t q) {
+    const uvec2 halves = unpackUint2x32(q);
+    return vec4(unpackFloat2x16(halves.x), unpackFloat2x16(halves.y));
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row0 = gl_WorkGroupID.x * 2u;
+    const uint row1 = row0 + 1u;
+    const uint t0 = gl_WorkGroupID.y * 8u;
+
+    if (row0 >= pc.out_dim || t0 >= pc.n_tok) return;
+    const bool has_row1 = row1 < pc.out_dim;
+    const uint tile_tokens = min(pc.n_tok - t0, 8u);
+    const uint w0base = row0 * pc.in_dim;
+    const uint w1base = row1 * pc.in_dim;
+
+    float acc[16];
+    for (uint t = 0u; t < 16u; t++) acc[t] = 0.0f;
+
+    const uint main_end = pc.in_dim & ~127u;
+    for (uint base = 0u; base < main_end; base += 128u) {
+        const vec4 w0v = f16x4_to_f32(
+                pc.w64.data[(w0base + base) / 4u + lane]);
+        const vec4 w1v = has_row1 ? f16x4_to_f32(
+                pc.w64.data[(w1base + base) / 4u + lane]) : vec4(0.0f);
+        for (uint t = 0u; t < tile_tokens; t++) {
+            const uint e0 = (t0 + t) * pc.in_dim + base + lane * 4u;
+            const vec4 xv = pc.x.data[e0 / 4u];
+            acc[t] += dot(w0v, xv);
+            if (has_row1) acc[8u + t] += dot(w1v, xv);
+        }
+    }
+
+    if (pc.in_dim > main_end) {
+        for (uint t = 0u; t < tile_tokens; t++) {
+            const uint xrow = (t0 + t) * pc.in_dim;
+            for (uint e0 = main_end + lane; e0 < pc.in_dim; e0 += 32u) {
+                const float w0h = float(unpackFloat2x16(
+                        uint(pc.w16.data[w0base + e0])).x);
+                const float xv = pc.x.data[(xrow + e0) / 4u][e0 % 4u];
+                acc[t] += w0h * xv;
+                if (has_row1) {
+                    const float w1h = float(unpackFloat2x16(
+                            uint(pc.w16.data[w1base + e0])).x);
+                    acc[8u + t] += w1h * xv;
+                }
+            }
+        }
+    }
+
+    for (uint t = 0u; t < tile_tokens; t++) {
+        const float s0 = subgroupAdd(acc[t]);
+        if (lane == 0u) pc.dst.data[(t0 + t) * pc.out_dim + row0] = s0;
+        if (has_row1) {
+            const float s1 = subgroupAdd(acc[8u + t]);
+            if (lane == 0u) pc.dst.data[(t0 + t) * pc.out_dim + row1] = s1;
+        }
+    }
+}

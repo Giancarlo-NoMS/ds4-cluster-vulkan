@@ -1,0 +1,75 @@
+// vk_matvec_iq4_nl.comp — IQ4_NL matvec for the Qwen4Exp Vulkan path.
+//
+// IQ4_NL has 32 values per 18-byte block: one f16 scale followed by 16
+// bytes containing the low-nibble half (values 0..15) and high-nibble half
+// (values 16..31). Keep the kernel conservative for Radeon 780M/RDNA3:
+// one wave32 per output row, no LDS, and fp32 accumulation.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+struct block_iq4_nl {
+    uint16_t d;
+    uint8_t qs[16];
+};
+
+layout(buffer_reference, std430) readonly buffer RefIQ4NL {
+    block_iq4_nl blocks[];
+};
+layout(buffer_reference, std430) readonly buffer RefF32 {
+    vec4 data[];
+};
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefIQ4NL w;
+    RefF32 x;
+    RefF32Out dst;
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+const int kvalues_iq4nl[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113);
+
+float f16_bits(uint16_t bits) {
+    return unpackFloat2x16(uint(bits)).x;
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.x;
+    const uint tok = gl_WorkGroupID.y;
+    if (row >= pc.out_dim || tok >= pc.n_tok) return;
+
+    const uint blocks_per_row = pc.in_dim / 32u;
+    const uint row_block = row * blocks_per_row;
+    const uint x_row = tok * pc.in_dim;
+    const uint byte = lane & 15u;
+    const bool high = lane >= 16u;
+
+    float sumf = 0.0f;
+    for (uint block = 0u; block < blocks_per_row; block++) {
+        const block_iq4_nl b = pc.w.blocks[row_block + block];
+        const uint packed = uint(b.qs[byte]);
+        const uint q = high ? (packed >> 4u) : (packed & 15u);
+        const uint e = x_row + block * 32u + lane;
+        const float weight = f16_bits(b.d) * float(kvalues_iq4nl[q]);
+        sumf += weight * pc.x.data[e / 4u][e & 3u];
+    }
+
+    const float total = subgroupAdd(sumf);
+    if (lane == 0u) pc.dst.data[tok * pc.out_dim + row] = total;
+}

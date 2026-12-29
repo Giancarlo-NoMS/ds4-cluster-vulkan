@@ -1,0 +1,163 @@
+// vk_moe_sum6.comp — routed-expert Q2_K down projection summed over the
+// expert slots, mirror of Metal kernel_mul_mv_id_q2_K_sum6_f32 (the _id_
+// variant: expert addresses resolved IN-KERNEL from the GPU-side
+// `selected` ids — no host readback, no address table, no submit+wait).
+// The mid rows already carry the route weights (baked by the pair_swiglu
+// tail), so this kernel only computes out[row] = sum_slot W_down_slot *
+// mid[slot].
+//
+// Grid (row_groups, n_tokens, 1), 64 threads = 2 wave32 groups; a wave
+// covers N_R0=4 output rows. Lanes map to 32-elem chunks like Metal:
+// ix = tiisg/8, iq = (tiisg%8)/4, ir = tiisg%4, is = ir/2. Q2_K blocks
+// ({u8 scales[16]; u8 qs[64]; u16 d, dmin}, 84 B) read through u8/u16
+// buffer_reference views over the per-expert row addresses.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_NV_explicit_typecast : require
+#extension GL_GOOGLE_include_directive : require
+
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefI32 { int v[]; };
+layout(buffer_reference, std430) readonly buffer RefU8 { uint8_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    uint64_t down_base; // device address VALUE of expert 0's down rows
+    RefF32 mid;         // f32 [n_tokens][n_expert][expert_mid_dim]
+    uint64_t mid_raw;   // raw address of mid (vec4 window path)
+    RefF32W dst;        // f32 [n_tokens][out_dim]
+    RefI32 selected;    // i32 [n_tokens][n_expert] expert ids
+    uint ne00;          // expert_mid_dim (2048)
+    uint ne0;           // out_dim (4096)
+    uint nb01;          // down row bytes (84 * ne00/256)
+    uint nb02;          // down expert bytes (expert stride)
+    uint ne02;          // n_total_expert (id bounds)
+    uint mid_row_bytes; // expert_mid_dim * 4
+    uint mid_token_bytes; // n_expert * expert_mid_dim * 4
+    uint n_tokens;
+    uint n_expert;
+    int tp_base;    /* TP-EP: first owned expert id (0 when world<2) */
+    int tp_count;   /* TP-EP: owned expert count (0 = no split) */
+    uint64_t addend; /* shared-expert contribution added to the output
+                      * (Metal tp_addend; 0 = none) */
+} pc;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint r0 = gl_WorkGroupID.x;
+    const uint token = gl_WorkGroupID.y;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sg = gl_SubgroupID;
+
+    const uint NSG = 2u;
+    const uint NR0 = 4u;
+    const uint first_row = (r0 * NSG + sg) * NR0;
+    const uint nb = pc.ne00 / 256u;         /* Q2_K blocks per row */
+    const uint nb01_16 = pc.nb01 / 2u;      /* u16 row stride */
+    const uint mid_stride = pc.mid_row_bytes / 4u;
+    const uint mid_base = token * (pc.mid_token_bytes / 4u);
+
+    const uint ix = lane / 8u;
+    const uint it = lane % 8u;
+    const uint iq = it / 4u;
+    const uint ir = it % 4u;
+    const uint is = (8u * ir) / 16u;
+
+    float sumf[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+    for (uint slot = 0u; slot < pc.n_expert; slot++) {
+        /* in-kernel expert resolution (Metal _id_ variant): invalid ids
+         * (never produced by the router; defensive only) skip the slot so
+         * no address is ever dereferenced. */
+        const int exp_id = pc.selected.v[token * pc.n_expert + slot];
+        if (exp_id < 0 || uint(exp_id) >= pc.ne02) continue;
+        uint expo = uint(exp_id);
+        if (pc.tp_count > 0) {
+            /* TP-EP ownership: only the resident contiguous range is
+             * mapped at down_base; non-owned experts are the peer's. */
+            if (expo < uint(pc.tp_base) || expo >= uint(pc.tp_base + pc.tp_count)) continue;
+            expo -= uint(pc.tp_base);
+        }
+        const uint64_t dbase = pc.down_base + uint64_t(expo) * pc.nb02 +
+                               (uint64_t)first_row * pc.nb01;
+        const uint ybase = mid_base + slot * mid_stride;
+
+        for (uint ib = ix; ib < nb; ib += 4u) {
+            float yl[32];
+            float sumy[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            /* the mid chunk advances WITH the block index (Metal advances
+             * the y pointer by 256 per block); ix*256 was loop-invariant. */
+            const uint y4 = ybase + ib * 256u + 128u * iq + 8u * ir;
+            for (uint i = 0u; i < 8u; ++i) {
+                yl[i + 0u] = pc.mid.v[y4 + i + 0u];  sumy[0] += yl[i + 0u];
+                yl[i + 8u] = pc.mid.v[y4 + i + 32u]; sumy[1] += yl[i + 8u];
+                yl[i + 16u] = pc.mid.v[y4 + i + 64u]; sumy[2] += yl[i + 16u];
+                yl[i + 24u] = pc.mid.v[y4 + i + 96u]; sumy[3] += yl[i + 24u];
+            }
+
+            const uint64_t blk = dbase + (uint64_t)ib * 84u;
+            const uint sc_off = 8u * iq + is;         /* u8 in scales[16] */
+            const uint qs_off = 16u * iq + 4u * ir;   /* u16 in qs[64] */
+            RefU8 sc_ref = RefU8(blk);
+            RefU16 qs_ref = RefU16(blk + 16u);
+            RefU16 dh_ref = RefU16(blk + 80u);
+
+            for (uint row = 0u; row < NR0; row++) {
+                if (first_row + row < pc.ne0) {
+                    float acc1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                    float acc2[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                    for (uint i = 0u; i < 8u; i += 2u) {
+                        const uint q = uint(qs_ref.v[qs_off + i / 2u]);
+                        acc1[0] += yl[i + 0u] * float(q & 0x0003u);
+                        acc2[0] += yl[i + 1u] * float(q & 0x0300u);
+                        acc1[1] += yl[i + 8u] * float(q & 0x000cu);
+                        acc2[1] += yl[i + 9u] * float(q & 0x0c00u);
+                        acc1[2] += yl[i + 16u] * float(q & 0x0030u);
+                        acc2[2] += yl[i + 17u] * float(q & 0x3000u);
+                        acc1[3] += yl[i + 24u] * float(q & 0x00c0u);
+                        acc2[3] += yl[i + 25u] * float(q & 0xc000u);
+                    }
+                    const float dall = float(unpackFloat2x16(uint(dh_ref.v[0])).x);
+                    const float dmin = float(unpackFloat2x16(uint(dh_ref.v[1])).x) *
+                                       (1.0f / 16.0f);
+                    sumf[row] += dall *
+                        ((acc1[0] + (1.0f / 256.0f) * acc2[0]) * float(sc_ref.v[sc_off + 0u] & 0x0fu) * (1.0f / 1.0f) +
+                         (acc1[1] + (1.0f / 256.0f) * acc2[1]) * float(sc_ref.v[sc_off + 2u] & 0x0fu) * (1.0f / 4.0f) +
+                         (acc1[2] + (1.0f / 256.0f) * acc2[2]) * float(sc_ref.v[sc_off + 4u] & 0x0fu) * (1.0f / 16.0f) +
+                         (acc1[3] + (1.0f / 256.0f) * acc2[3]) * float(sc_ref.v[sc_off + 6u] & 0x0fu) * (1.0f / 64.0f)) -
+                        dmin * (sumy[0] * float(sc_ref.v[sc_off + 0u] & 0xf0u) +
+                                sumy[1] * float(sc_ref.v[sc_off + 2u] & 0xf0u) +
+                                sumy[2] * float(sc_ref.v[sc_off + 4u] & 0xf0u) +
+                                sumy[3] * float(sc_ref.v[sc_off + 6u] & 0xf0u));
+                }
+
+                /* advance to the next row of this block (offsets stay in
+                 * the read indices, like Metal's pointer advance) */
+                sc_ref = RefU8(blk + (uint64_t)(row + 1u) * pc.nb01);
+                qs_ref = RefU16(blk + 16u + (uint64_t)(row + 1u) * pc.nb01);
+                dh_ref = RefU16(blk + 80u + (uint64_t)(row + 1u) * pc.nb01);
+            }
+        }
+    }
+
+    const uint dst_base = token * pc.ne0;
+    for (uint row = 0u; row < NR0 && first_row + row < pc.ne0; ++row) {
+        const float sum_all = subgroupAdd(sumf[row]);
+        if (lane == 0u) {
+            float addv = 0.0f;
+            if (pc.addend != 0ul)
+                addv = RefF32(pc.addend).v[dst_base + first_row + row];
+            pc.dst.v[dst_base + first_row + row] = sum_all + addv;
+        }
+    }
+}

@@ -1,0 +1,60 @@
+// vk_get_rows_f16.comp — F16 embedding row gather, mirror of Metal
+// kernel_get_rows_f16_f32 (the DS4F token_embd is F16 in every variant;
+// Metal's embed_token_hc_tensor uses this kernel unconditionally):
+// out[t][d] = f16_to_f32(weight[tokens[t]][d]). One threadgroup of 32
+// threads per (32-element chunk, token).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+/* Keep the source storage as 32-bit words.  RADV/Phoenix has shown a GPUVM
+ * permission fault for the native float16_t buffer-reference path in the
+ * HC embedding test.  The table is still an F16 table; this representation
+ * only changes the load to a pair of raw half words and decodes them in
+ * registers, avoiding 16-bit storage access in the descriptor. */
+layout(buffer_reference, std430) readonly buffer RefF16Raw {
+    uint v[];
+};
+layout(buffer_reference, std430) readonly buffer RefI32 {
+    int v[];
+};
+layout(buffer_reference, std430) buffer RefF32W {
+    float v[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefF16Raw src0;  /* raw uint32 pairs containing the F16 table */
+    RefI32 src1;     /* i32 [n_tokens] token ids */
+    RefF32W dst;     /* f32 [n_tokens][n_embd] */
+    uint n_vocab;
+    uint n_tokens;
+    uint n_embd;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint chunk = gl_WorkGroupID.x;
+    const uint tok_i = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x;
+    if (tok_i >= pc.n_tokens) return;
+
+    const int token = pc.src1.v[tok_i];
+    if (token < 0 || uint(token) >= pc.n_vocab) return;
+
+    const uint nb = (pc.n_embd + 31u) / 32u;
+    if (chunk >= nb) return;
+
+    const uint i0 = chunk * 32u;
+    const uint idx = i0 + tid;
+    if (idx < pc.n_embd) {
+        const uint hidx = uint(token) * pc.n_embd + idx;
+        const uint packed = pc.src0.v[hidx >> 1u];
+        const vec2 pair = unpackFloat2x16(packed);
+        pc.dst.v[tok_i * pc.n_embd + idx] =
+            (hidx & 1u) == 0u ? pair.x : pair.y;
+    }
+}

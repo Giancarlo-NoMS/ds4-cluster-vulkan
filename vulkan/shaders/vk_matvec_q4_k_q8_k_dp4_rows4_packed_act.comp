@@ -1,0 +1,127 @@
+// Four-row Q4_K x Q8_K packed-dot kernel for RDNA3 Wave32.
+//
+// This is an activation-representation-only probe against
+// vk_matvec_q4_k_q8_k_dp4_rows4.  Q4_K weight loads/unpack, four-row geometry,
+// barriers, reduction, and output arithmetic intentionally remain unchanged.
+// Only the Q8_K tile changes from 256 scalar int LDS values to 64 packed
+// dwords, so the existing dotPacked4x8EXT consumer can read each 4-byte group
+// directly.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+struct block_q4_k {
+    uint16_t d;
+    uint16_t dmin;
+    uint8_t scales[12];
+    uint8_t qs[128];
+};
+
+// Layout-compatible view of the canonical 292-byte Q8_K block:
+// float d (4 B), 256 activation bytes (256 B), and bsums (32 B).
+struct block_q8_k_packed {
+    float d;
+    uint qs[64];
+    int16_t bsums[16];
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ4K { block_q4_k blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefQ8KPacked { block_q8_k_packed blocks[]; };
+layout(buffer_reference, std430) buffer RefF32Out { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefQ4K w;
+    RefQ8KPacked x;
+    RefF32Out dst;
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+shared uint sx_q_packed[64];
+shared float sx_d;
+
+float f16_bits(uint16_t bits) { return unpackFloat2x16(uint(bits)).x; }
+
+void q4_k_scale_min(uint group, uint8_t scales[12], out uint sc, out uint mn) {
+    if (group < 4u) {
+        sc = uint(scales[group]) & 63u;
+        mn = uint(scales[group + 4u]) & 63u;
+    } else {
+        sc = (uint(scales[group + 4u]) & 15u) |
+             ((uint(scales[group - 4u]) >> 6u) << 4u);
+        mn = (uint(scales[group + 4u]) >> 4u) |
+             ((uint(scales[group]) >> 6u) << 4u);
+    }
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint cluster = lane >> 3u;
+    const uint group = lane & 7u;
+    const uint row = gl_WorkGroupID.x * 4u + cluster;
+    const uint tok = gl_WorkGroupID.y;
+    const bool row_valid = row < pc.out_dim && tok < pc.n_tok;
+    const uint blocks_per_row = pc.in_dim / 256u;
+    const uint x_block = tok * blocks_per_row;
+    float sumf = 0.0f;
+
+    for (uint block = 0u; block < blocks_per_row; block++) {
+        const uint xb = x_block + block;
+        if (lane == 0u)
+            sx_d = pc.x.blocks[xb].d;
+
+        // Two aligned dword loads per lane cover all 64 packed dwords.  The
+        // original Q4 scheduling and barriers are retained.
+        sx_q_packed[lane] = pc.x.blocks[xb].qs[lane];
+        sx_q_packed[32u + lane] = pc.x.blocks[xb].qs[32u + lane];
+        barrier();
+
+        if (row_valid) {
+            const uint wb_index = row * blocks_per_row + block;
+            const uint16_t d_raw = pc.w.blocks[wb_index].d;
+            const uint16_t dmin_raw = pc.w.blocks[wb_index].dmin;
+            uint sc, mn;
+            q4_k_scale_min(group, pc.w.blocks[wb_index].scales, sc, mn);
+            const float d = f16_bits(d_raw) * sx_d * float(sc);
+            const float minv = f16_bits(dmin_raw) * sx_d;
+            const uint ql_base = (group >> 1u) * 32u;
+            const uint q_shift = (group & 1u) * 4u;
+
+            [[unroll]] for (uint j = 0u; j < 32u; j += 4u) {
+                uint qpack = 0u;
+                const uint xbits = sx_q_packed[group * 8u + (j >> 2u)];
+                int xsum = 0;
+                [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                    const uint q = (uint(pc.w.blocks[wb_index].qs[
+                        ql_base + j + k]) >> q_shift) & 15u;
+                    // Preserve the signed Q8_K byte semantics of the scalar
+                    // LDS baseline while keeping the packed dword consumer.
+                    const int xi = int(int8_t((xbits >> (8u * k)) & 255u));
+                    qpack |= q << (8u * k);
+                    xsum += xi;
+                }
+                const int dot = dotPacked4x8EXT(qpack, int(xbits));
+                sumf += d * float(dot) - minv * float(mn) * float(xsum);
+            }
+        }
+        // Make the next block's LDS write happen after all reads above.
+        barrier();
+    }
+
+    const float total = subgroupClusteredAdd(sumf, 8u);
+    if (row_valid && (lane & 7u) == 0u)
+        pc.dst.data[tok * pc.out_dim + row] = total;
+}

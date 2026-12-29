@@ -1,0 +1,91 @@
+// vk_matvec_q4_k_q8_k.comp — Q4_K weights × Q8_K activations.
+//
+// Qwen's CPU graph quantizes K-family activations to Q8_K before this dot.
+// Keep the same block arithmetic on Vulkan instead of silently using the
+// F32-input dequantizing kernel.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+struct block_q4_k {
+    uint16_t d;
+    uint16_t dmin;
+    uint8_t scales[12];
+    uint8_t qs[128];
+};
+
+struct block_q8_k {
+    float d;
+    int8_t qs[256];
+    int16_t bsums[16];
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ4K { block_q4_k blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefQ8K { block_q8_k blocks[]; };
+layout(buffer_reference, std430) buffer RefF32Out { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefQ4K w;
+    RefQ8K x;
+    RefF32Out dst;
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+float f16_bits(uint16_t bits) { return unpackFloat2x16(uint(bits)).x; }
+
+void q4_k_scale_min(uint group, uint8_t scales[12], out uint sc, out uint mn) {
+    if (group < 4u) {
+        sc = uint(scales[group]) & 63u;
+        mn = uint(scales[group + 4u]) & 63u;
+    } else {
+        sc = (uint(scales[group + 4u]) & 15u) |
+             ((uint(scales[group - 4u]) >> 6u) << 4u);
+        mn = (uint(scales[group + 4u]) >> 4u) |
+             ((uint(scales[group]) >> 6u) << 4u);
+    }
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row = gl_WorkGroupID.x;
+    const uint tok = gl_WorkGroupID.y;
+    if (row >= pc.out_dim || tok >= pc.n_tok) return;
+
+    const uint blocks_per_row = pc.in_dim / 256u;
+    const uint group = lane / 4u;
+    const uint lane_part = lane & 3u;
+    const uint row_block = row * blocks_per_row;
+    const uint x_block = tok * blocks_per_row;
+    float sumf = 0.0f;
+    for (uint block = 0u; block < blocks_per_row; block++) {
+        const block_q4_k wb = pc.w.blocks[row_block + block];
+        const block_q8_k xb = pc.x.blocks[x_block + block];
+        uint sc, mn;
+        q4_k_scale_min(group, wb.scales, sc, mn);
+        const float d = f16_bits(wb.d) * xb.d * float(sc);
+        const float minv = f16_bits(wb.dmin) * xb.d;
+        const uint ql_base = (group >> 1u) * 32u + lane_part * 8u;
+        const uint q_shift = (group & 1u) * 4u;
+        const uint x_base = group * 32u + lane_part * 8u;
+        [[unroll]] for (uint j = 0u; j < 8u; j += 4u) {
+            [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                const uint q = (uint(wb.qs[ql_base + j + k]) >> q_shift) & 15u;
+                sumf += (d * float(q) - minv * float(mn)) *
+                        float(xb.qs[x_base + j + k]);
+            }
+        }
+    }
+    const float total = subgroupAdd(sumf);
+    if (lane == 0u) pc.dst.data[tok * pc.out_dim + row] = total;
+}

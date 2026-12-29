@@ -1,0 +1,162 @@
+ds4: Linux cuda backend set oom_score_adj=1000
+ds4: pipeline cache loaded (665472 bytes)
+ds4: Vulkan backend: AMD Radeon 780M Graphics (RADV PHOENIX) (device subgroup 64, pipelines subgroup 32, min host import align 4096, coopmat available)
+ds4: pipeline warm-up: 71 pipelines in 0.0 s
+ds4: Vulkan backend: ds4_gpu_set_streaming_expert_cache_budget() not implemented yet
+ds4: TP expert shard (rank 1): mapping 219 spans, 33.71 GiB of 80.76 GiB
+ds4: vulkan model arena copy: 8.13 / 80.76 GiB
+ds4: vulkan model arena copy: 16.03 / 80.76 GiB
+ds4: vulkan model arena copy: 24.15 / 80.76 GiB
+ds4: vulkan model arena copy: 33.18 / 80.76 GiB
+ds4: arena page touch chunk 1/132 (8 MiB @ off 5333824): 0.9 ms ok
+ds4: arena page touch chunk 2/132 (185 MiB @ off 373648192): 1.2 ms ok
+ds4: arena page touch chunk 3/132 (236 MiB @ off 1025207104): 1.4 ms ok
+ds4: arena page touch chunk 4/132 (185 MiB @ off 1631939392): 1.1 ms ok
+ds4: arena page touch chunk 5/132 (185 MiB @ off 2185587520): 1.1 ms ok
+ds4: arena page touch chunk 6/132 (236 MiB @ off 2837146432): 1.2 ms ok
+ds4: arena page touch chunk 7/132 (185 MiB @ off 3443878720): 0.5 ms ok
+ds4: arena page touch chunk 8/132 (185 MiB @ off 3997526848): 0.5 ms ok
+ds4: arena page touch chunk 9/132 (236 MiB @ off 4649085760): 0.6 ms ok
+ds4: arena page touch chunk 10/132 (185 MiB @ off 5255818048): 0.5 ms ok
+ds4: arena page touch chunk 11/132 (185 MiB @ off 5809466176): 0.5 ms ok
+ds4: arena page touch chunk 12/132 (236 MiB @ off 6461025088): 0.6 ms ok
+ds4: arena page touch chunk 13/132 (185 MiB @ off 7067757376): 0.5 ms ok
+ds4: arena page touch chunk 14/132 (185 MiB @ off 7621405504): 0.5 ms ok
+ds4: arena page touch chunk 15/132 (236 MiB @ off 8272964416): 0.6 ms ok
+ds4: arena page touch chunk 16/132 (185 MiB @ off 8879696704): 0.5 ms ok
+ds4: arena page touch chunk 17/132 (185 MiB @ off 9433344832): 0.5 ms ok
+ds4: arena page touch chunk 18/132 (236 MiB @ off 10084903744): 0.6 ms ok
+ds4: arena page touch chunk 19/132 (185 MiB @ off 10691636032): 0.5 ms ok
+ds4: arena page touch chunk 20/132 (185 MiB @ off 11245284160): 0.5 ms ok
+ds4: arena page touch chunk 21/132 (236 MiB @ off 11896843072): 0.6 ms ok
+ds4: arena page touch chunk 22/132 (185 MiB @ off 12503575360): 0.5 ms ok
+ds4: arena page touch chunk 23/132 (185 MiB @ off 13057223488): 0.5 ms ok
+ds4: arena page touch chunk 24/132 (236 MiB @ off 13708782400): 0.6 ms ok
+ds4: arena page touch chunk 25/132 (185 MiB @ off 14315514688): 0.5 ms ok
+ds4: arena page touch chunk 26/132 (185 MiB @ off 14869162816): 0.5 ms ok
+ds4: arena page touch chunk 27/132 (236 MiB @ off 15520721728): 0.6 ms ok
+ds4: arena page touch chunk 28/132 (185 MiB @ off 16127454016): 0.5 ms ok
+ds4: arena page touch chunk 29/132 (185 MiB @ off 16681102144): 0.5 ms ok
+ds4: arena page touch chunk 30/132 (236 MiB @ off 17332661056): 0.6 ms ok
+ds4: arena page touch chunk 31/132 (185 MiB @ off 17939393344): 0.5 ms ok
+ds4: arena page touch chunk 32/132 (185 MiB @ off 18493041472): 0.5 ms ok
+ds4: arena page touch chunk 33/132 (236 MiB @ off 19144600384): 0.6 ms ok
+ds4: arena page touch chunk 34/132 (185 MiB @ off 19751332672): 0.5 ms ok
+ds4: arena page touch chunk 35/132 (185 MiB @ off 20304980800): 0.5 ms ok
+ds4: arena page touch chunk 36/132 (236 MiB @ off 20956539712): 0.6 ms ok
+ds4: arena page touch chunk 37/132 (185 MiB @ off 21563272000): 0.5 ms ok
+ds4: arena page touch chunk 38/132 (185 MiB @ off 22116920128): 0.5 ms ok
+ds4: arena page touch chunk 39/132 (236 MiB @ off 22768479040): 0.6 ms ok
+ds4: arena page touch chunk 40/132 (185 MiB @ off 23375211328): 0.5 ms ok
+ds4: arena page touch chunk 41/132 (185 MiB @ off 23928859456): 0.5 ms ok
+ds4: arena page touch chunk 42/132 (236 MiB @ off 24580418368): 0.6 ms ok
+ds4: arena page touch chunk 43/132 (185 MiB @ off 25187150656): 0.5 ms ok
+ds4: arena page touch chunk 44/132 (185 MiB @ off 25740798784): 0.5 ms ok
+ds4: arena page touch chunk 45/132 (236 MiB @ off 26392357696): 0.6 ms ok
+ds4: arena page touch chunk 46/132 (185 MiB @ off 26999089984): 0.5 ms ok
+ds4: arena page touch chunk 47/132 (185 MiB @ off 27552738112): 0.5 ms ok
+ds4: arena page touch chunk 48/132 (236 MiB @ off 28204297024): 0.6 ms ok
+ds4: arena page touch chunk 49/132 (185 MiB @ off 28811029312): 0.5 ms ok
+ds4: arena page touch chunk 50/132 (185 MiB @ off 29364677440): 0.5 ms ok
+ds4: arena page touch chunk 51/132 (236 MiB @ off 30016236352): 0.6 ms ok
+ds4: arena page touch chunk 52/132 (185 MiB @ off 30622968640): 0.5 ms ok
+ds4: arena page touch chunk 53/132 (185 MiB @ off 31176616768): 0.5 ms ok
+ds4: arena page touch chunk 54/132 (236 MiB @ off 31828175680): 0.6 ms ok
+ds4: arena page touch chunk 55/132 (185 MiB @ off 32434907968): 0.5 ms ok
+ds4: arena page touch chunk 56/132 (185 MiB @ off 32988556096): 0.5 ms ok
+ds4: arena page touch chunk 57/132 (236 MiB @ off 33640115008): 0.6 ms ok
+ds4: arena page touch chunk 58/132 (185 MiB @ off 34246847296): 0.5 ms ok
+ds4: arena page touch chunk 59/132 (185 MiB @ off 34800495424): 0.5 ms ok
+ds4: arena page touch chunk 60/132 (236 MiB @ off 35452054336): 0.6 ms ok
+ds4: arena page touch chunk 61/132 (185 MiB @ off 36058786624): 0.5 ms ok
+ds4: arena page touch chunk 62/132 (185 MiB @ off 36612434752): 0.5 ms ok
+ds4: arena page touch chunk 63/132 (236 MiB @ off 37263993664): 0.6 ms ok
+ds4: arena page touch chunk 64/132 (185 MiB @ off 37870725952): 0.5 ms ok
+ds4: arena page touch chunk 65/132 (185 MiB @ off 38424374080): 0.5 ms ok
+ds4: arena page touch chunk 66/132 (236 MiB @ off 39075932992): 0.6 ms ok
+ds4: arena page touch chunk 67/132 (185 MiB @ off 39682665280): 0.5 ms ok
+ds4: arena page touch chunk 68/132 (185 MiB @ off 40236313408): 0.5 ms ok
+ds4: arena page touch chunk 69/132 (236 MiB @ off 40887872320): 0.6 ms ok
+ds4: arena page touch chunk 70/132 (185 MiB @ off 41494604608): 0.5 ms ok
+ds4: arena page touch chunk 71/132 (185 MiB @ off 42048252736): 0.5 ms ok
+ds4: arena page touch chunk 72/132 (236 MiB @ off 42699811648): 0.6 ms ok
+ds4: arena page touch chunk 73/132 (185 MiB @ off 43306543936): 0.5 ms ok
+ds4: arena page touch chunk 74/132 (185 MiB @ off 43860192064): 0.5 ms ok
+ds4: arena page touch chunk 75/132 (236 MiB @ off 44511750976): 0.6 ms ok
+ds4: arena page touch chunk 76/132 (185 MiB @ off 45118483264): 0.5 ms ok
+ds4: arena page touch chunk 77/132 (185 MiB @ off 45672131392): 0.5 ms ok
+ds4: arena page touch chunk 78/132 (236 MiB @ off 46323690304): 0.6 ms ok
+ds4: arena page touch chunk 79/132 (185 MiB @ off 46930422592): 0.5 ms ok
+ds4: arena page touch chunk 80/132 (185 MiB @ off 47484070720): 0.5 ms ok
+ds4: arena page touch chunk 81/132 (236 MiB @ off 48135629632): 0.6 ms ok
+ds4: arena page touch chunk 82/132 (185 MiB @ off 48742361920): 0.5 ms ok
+ds4: arena page touch chunk 83/132 (185 MiB @ off 49296010048): 0.5 ms ok
+ds4: arena page touch chunk 84/132 (236 MiB @ off 49947568960): 0.6 ms ok
+ds4: arena page touch chunk 85/132 (185 MiB @ off 50554301248): 0.5 ms ok
+ds4: arena page touch chunk 86/132 (185 MiB @ off 51107949376): 0.5 ms ok
+ds4: arena page touch chunk 87/132 (236 MiB @ off 51759508288): 0.6 ms ok
+ds4: arena page touch chunk 88/132 (185 MiB @ off 52366240576): 0.5 ms ok
+ds4: arena page touch chunk 89/132 (185 MiB @ off 52919888704): 0.5 ms ok
+ds4: arena page touch chunk 90/132 (236 MiB @ off 53571447616): 0.6 ms ok
+ds4: arena page touch chunk 91/132 (185 MiB @ off 54178179904): 0.5 ms ok
+ds4: arena page touch chunk 92/132 (185 MiB @ off 54731828032): 0.5 ms ok
+ds4: arena page touch chunk 93/132 (236 MiB @ off 55383386944): 0.6 ms ok
+ds4: arena page touch chunk 94/132 (185 MiB @ off 55990119232): 0.5 ms ok
+ds4: arena page touch chunk 95/132 (185 MiB @ off 56543767360): 0.5 ms ok
+ds4: arena page touch chunk 96/132 (236 MiB @ off 57195326272): 0.6 ms ok
+ds4: arena page touch chunk 97/132 (185 MiB @ off 57802058560): 0.5 ms ok
+ds4: arena page touch chunk 98/132 (185 MiB @ off 58355706688): 0.5 ms ok
+ds4: arena page touch chunk 99/132 (236 MiB @ off 59007265600): 0.6 ms ok
+ds4: arena page touch chunk 100/132 (185 MiB @ off 59613997888): 0.5 ms ok
+ds4: arena page touch chunk 101/132 (185 MiB @ off 60167646016): 0.5 ms ok
+ds4: arena page touch chunk 102/132 (236 MiB @ off 60819204928): 0.6 ms ok
+ds4: arena page touch chunk 103/132 (185 MiB @ off 61425937216): 0.5 ms ok
+ds4: arena page touch chunk 104/132 (185 MiB @ off 61979585344): 0.5 ms ok
+ds4: arena page touch chunk 105/132 (236 MiB @ off 62631144256): 0.6 ms ok
+ds4: arena page touch chunk 106/132 (185 MiB @ off 63237876544): 0.5 ms ok
+ds4: arena page touch chunk 107/132 (185 MiB @ off 63791524672): 0.5 ms ok
+ds4: arena page touch chunk 108/132 (236 MiB @ off 64443083584): 0.6 ms ok
+ds4: arena page touch chunk 109/132 (185 MiB @ off 65049815872): 0.5 ms ok
+ds4: arena page touch chunk 110/132 (185 MiB @ off 65603464000): 0.5 ms ok
+ds4: arena page touch chunk 111/132 (236 MiB @ off 66255022912): 0.6 ms ok
+ds4: arena page touch chunk 112/132 (185 MiB @ off 66861755200): 0.5 ms ok
+ds4: arena page touch chunk 113/132 (185 MiB @ off 67415403328): 0.5 ms ok
+ds4: arena page touch chunk 114/132 (236 MiB @ off 68066962240): 0.6 ms ok
+ds4: arena page touch chunk 115/132 (185 MiB @ off 68673694528): 0.5 ms ok
+ds4: arena page touch chunk 116/132 (185 MiB @ off 69227342656): 0.5 ms ok
+ds4: arena page touch chunk 117/132 (236 MiB @ off 69878901568): 0.6 ms ok
+ds4: arena page touch chunk 118/132 (185 MiB @ off 70485633856): 0.5 ms ok
+ds4: arena page touch chunk 119/132 (185 MiB @ off 71039281984): 0.5 ms ok
+ds4: arena page touch chunk 120/132 (236 MiB @ off 71690840896): 0.6 ms ok
+ds4: arena page touch chunk 121/132 (185 MiB @ off 72297573184): 0.5 ms ok
+ds4: arena page touch chunk 122/132 (185 MiB @ off 72851221312): 0.5 ms ok
+ds4: arena page touch chunk 123/132 (236 MiB @ off 73502780224): 0.6 ms ok
+ds4: arena page touch chunk 124/132 (185 MiB @ off 74109512512): 0.5 ms ok
+ds4: arena page touch chunk 125/132 (185 MiB @ off 74663160640): 0.5 ms ok
+ds4: arena page touch chunk 126/132 (236 MiB @ off 75314719552): 0.6 ms ok
+ds4: arena page touch chunk 127/132 (185 MiB @ off 75921451840): 0.5 ms ok
+ds4: arena page touch chunk 128/132 (185 MiB @ off 76475099968): 0.5 ms ok
+ds4: arena page touch chunk 129/132 (236 MiB @ off 77126658880): 0.6 ms ok
+ds4: arena page touch chunk 130/132 (4026 MiB @ off 77733391168): 9.6 ms ok
+ds4: arena page touch chunk 131/132 (4007 MiB @ off 81955146560): 9.6 ms ok
+ds4: arena page touch chunk 132/132 (536 MiB @ off 86157468544): 1.5 ms ok
+ds4: CUDA preparing model tensor mappings
+ds4: CUDA startup model preparation covered 8.20 GiB of tensor spans in 0.000s
+ds4: cuda backend initialized for graph diagnostics
+ds4: memory: KV 0.78 GiB (raw 0.36 + compressed 0.42) + buffers 0.25 GiB + resident model 33.71 GiB = 34.74 GiB planned
+ds4: memory detail: ctx=32768 prefill_cap=4096 raw_kv_rows=4352 compressed_kv_rows=8194 backend=cuda
+ds4-tp: connecting to 10.10.10.1:50052 ... (Connection refused)
+ds4-tp: connecting to 10.10.10.1:50052 ... (Connection refused)
+ds4-tp: connecting to 10.10.10.1:50052 ... (Connection refused)
+ds4-tp: connecting to 10.10.10.1:50052 ... (Connection refused)
+ds4-tp: fast-status protocol negotiated (RDMA status sync skipped on success)
+ds4-tp: rdma device rocep1s0f0 (port state 4)
+ds4-tp: leader connected, transport=rdma
+ds4: TP gate service rank 1, expert split 166/90 (stream-ordered timeline gates)
+tensor parallelism bound: rank 1, 65/35 expert split, rdma transporttp worker ready for mirrored sessionsds4: Q8_0 matvec LOAD_MODE=0 (0=scalar i8, 1=uvec4 windows)
+ds4: Vulkan backend: ds4_gpu_attn_q_b_f16_head_rms_rope_tail_tensor() not implemented yet
+ds4: push-constant block for pipeline 0x55d6237a04a0 (vk_rms_norm_spv) contains a zero 64-bit word at offset 8 (device-address 0 write risk, run-16 fault class) qwords: ffff8009fba00000 0000000000000000 ffff8009fba00000 0000048000000200 00000000358637bd
+ds4: Vulkan backend: ds4_gpu_attention_output_q8_batch_f16_tensor() not implemented yet
+ds4: MoE shaders OT-3 (bfe halves+unroll) (DS4_VK_MOE_LOAD_MODE=4)
+ds4: Vulkan backend: ds4_gpu_matmul_q8_0_f16_out_tensor() not implemented yet
+ds4: Vulkan backend: ds4_gpu_matmul_f16_pair_compressor_store_tensor() not implemented yet

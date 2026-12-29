@@ -1,0 +1,113 @@
+// vk_shared_gate_up_q6_k_swiglu.comp — shared-expert Q6_K gate/up matvec
+// fused with the SwiGLU activation. Each activation element is loaded once
+// for both projections; accumulation matches vk_matvec_q6_k.comp.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+struct block_q6_k {
+    uint8_t ql[128];
+    uint8_t qh[64];
+    int8_t scales[16];
+    uint16_t d;
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ6K {
+    block_q6_k blocks[];
+};
+layout(buffer_reference, std430) readonly buffer RefF32 {
+    vec4 data[];
+};
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefQ6K wg;
+    RefQ6K wu;
+    RefF32 x;
+    RefF32Out dst_gate;
+    RefF32Out dst_up;
+    RefF32Out dst_mid;
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    float clamp;
+    uint store_gate_up;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+float f16_bits(uint16_t bits) {
+    return unpackFloat2x16(uint(bits)).x;
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row = gl_WorkGroupID.x;
+    const uint tok = gl_WorkGroupID.y;
+    if (row >= pc.out_dim || tok >= pc.n_tok) return;
+
+    const uint blocks_per_row = pc.in_dim / 256u;
+    const uint row_block = row * blocks_per_row;
+    const uint x_row = tok * pc.in_dim;
+    float sumg = 0.0f;
+    float sumu = 0.0f;
+
+    for (uint block = 0u; block < blocks_per_row; block++) {
+        const block_q6_k bg = pc.wg.blocks[row_block + block];
+        const block_q6_k bu = pc.wu.blocks[row_block + block];
+        const float dg = f16_bits(bg.d);
+        const float du = f16_bits(bu.d);
+        for (uint half_idx = 0u; half_idx < 2u; half_idx++) {
+            for (uint quarter = 0u; quarter < 4u; quarter++) {
+                const uint within = quarter & 1u;
+                const uint ql_base = half_idx * 64u + within * 32u;
+                const uint qh_base = half_idx * 32u;
+                const uint qh_shift = quarter * 2u;
+                const uint scale_base = half_idx * 8u + quarter * 2u;
+                const uint lowg = quarter < 2u
+                    ? (uint(bg.ql[ql_base + lane]) & 15u)
+                    : ((uint(bg.ql[ql_base + lane]) >> 4u) & 15u);
+                const uint highg = (uint(bg.qh[qh_base + lane]) >> qh_shift) & 3u;
+                const int qg = int(lowg | (highg << 4u)) - 32;
+                const uint lowu = quarter < 2u
+                    ? (uint(bu.ql[ql_base + lane]) & 15u)
+                    : ((uint(bu.ql[ql_base + lane]) >> 4u) & 15u);
+                const uint highu = (uint(bu.qh[qh_base + lane]) >> qh_shift) & 3u;
+                const int qu = int(lowu | (highu << 4u)) - 32;
+                const int scg = int(bg.scales[scale_base + lane / 16u]);
+                const int scu = int(bu.scales[scale_base + lane / 16u]);
+                const uint e = x_row + block * 256u +
+                               half_idx * 128u + quarter * 32u + lane;
+                const float xv = pc.x.data[e / 4u][e & 3u];
+                sumg += dg * float(scg * qg) * xv;
+                sumu += du * float(scu * qu) * xv;
+            }
+        }
+    }
+
+    const float g = subgroupAdd(sumg);
+    const float u = subgroupAdd(sumu);
+    const uint o = tok * pc.out_dim + row;
+    if (lane == 0u) {
+        if (pc.store_gate_up != 0u) {
+            pc.dst_gate.data[o] = g;
+            pc.dst_up.data[o] = u;
+        }
+        float gv = g;
+        float uv = u;
+        if (pc.clamp > 1.0e-6f) {
+            gv = min(gv, pc.clamp);
+            uv = clamp(uv, -pc.clamp, pc.clamp);
+        }
+        const float silu = gv / (1.0f + exp(-gv));
+        pc.dst_mid.data[o] = silu * uv;
+    }
+}

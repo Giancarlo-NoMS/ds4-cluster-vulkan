@@ -1,0 +1,64 @@
+// vk_sort_i32_rows_asc.comp — ascending bitonic sort of each token's
+// selected compressed-row ids (cache order for the indexed attention),
+// mirror of Metal kernel_dsv4_sort_i32_rows_asc. One workgroup per row,
+// top_k <= 512; the network stages replicate the Metal loop bounds
+// exactly (k = 2, 4, ... <= top_k).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) buffer RefI32 { int v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefI32 src;   // i32 [n_rows][top_k], in-place
+    RefI32 dst;
+    uint top_k;
+    uint n_rows;
+    uint pad0, pad1;
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+shared int row_tmp[512];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint top_k = pc.top_k;
+    if (row >= pc.n_rows || top_k == 0u) return;
+
+    /* Bitonic networks only sort power-of-two lengths. Pad to the next
+     * power of two with INT_MAX so the valid ids sort to the front (the
+     * non-power-of-two case was previously left partially ordered: e.g.
+     * 11 ids kept "... 10 9 8", which the direct selected-id attention
+     * consumer would then visit out of ascending order). top_k <= 512. */
+    uint npow = 1u;
+    while (npow < top_k) npow <<= 1u;
+
+    for (uint i = tid; i < npow; i += 256u) {
+        row_tmp[i] = i < top_k ? pc.src.v[i + row * top_k] : int(0x7fffffff);
+    }
+    barrier();
+
+    for (uint k = 2u; k <= npow; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            for (uint i = tid; i < npow; i += 256u) {
+                const uint other = i ^ j;
+                if (other > i) {
+                    const int a = row_tmp[i];
+                    const int b = row_tmp[other];
+                    const bool up = (i & k) == 0u;
+                    if ((up && a > b) || (!up && a < b)) {
+                        row_tmp[i] = b;
+                        row_tmp[other] = a;
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+
+    for (uint i = tid; i < top_k; i += 256u) {
+        pc.dst.v[i + row * top_k] = row_tmp[i];
+    }
+}

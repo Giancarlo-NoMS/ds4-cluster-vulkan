@@ -1,0 +1,139 @@
+// Four-row Q5_K x Q8_K kernel for Wave32 on GFX11.
+//
+// Experimental activation-broadcast variant.  The Q8_K payload remains
+// shared by all four output rows, but its 256 int8 values are loaded as
+// sixty-four packed dwords over two Wave32 passes and distributed with
+// subgroup shuffles.  This removes the activation LDS store/load round-trip
+// while retaining the Q5 packed-dot and the existing weight/dequant path.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+struct block_q5_k {
+    uint16_t d;
+    uint16_t dmin;
+    uint8_t scales[12];
+    uint8_t qh[32];
+    uint8_t qs[128];
+};
+
+// This is byte-for-byte the canonical block_q8_K layout.  qs is viewed as
+// 64 dwords so each lane can load four activation bytes at once; the
+// following bsums field keeps the 292-byte stride unchanged.
+struct block_q8_k_packed {
+    float d;
+    uint qs[64];
+    int16_t bsums[16];
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ5K { block_q5_k blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefQ8KPacked { block_q8_k_packed blocks[]; };
+layout(buffer_reference, std430) buffer RefF32Out { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefQ5K w;
+    RefQ8KPacked x;
+    RefF32Out dst;
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+float f16_bits(uint16_t bits) { return unpackFloat2x16(uint(bits)).x; }
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint cluster = lane >> 3u;
+    const uint sublane = lane & 7u;
+    const uint row = gl_WorkGroupID.x * 4u + cluster;
+    const uint tok = gl_WorkGroupID.y;
+    const bool row_valid = row < pc.out_dim && tok < pc.n_tok;
+    const uint blocks_per_row = pc.in_dim / 256u;
+    const uint row_base = row * blocks_per_row;
+    const uint x_base = tok * blocks_per_row;
+    float sumf = 0.0f;
+
+    for (uint block = 0u; block < blocks_per_row; block++) {
+        const uint xb = x_base + block;
+
+        // Lane 0 owns the scalar Q8_K scale.  Broadcast its bits directly;
+        // all rows therefore consume the same value without LDS state.
+        uint xd_bits = 0u;
+        if (lane == 0u)
+            xd_bits = floatBitsToUint(pc.x.blocks[xb].d);
+        const float xd = uintBitsToFloat(subgroupShuffle(xd_bits, 0u));
+
+        const uint wb = row_base + block;
+        const uint group = sublane;
+        int weighted = 0;
+        int xsum = 0;
+
+        // A Wave32 has 32 source lanes but Q8_K has 64 packed dwords.  Run
+        // two uniform half-waves: lanes 0..31 load qs[0..31], then
+        // qs[32..63].  Groups 0..3 consume the first pass and groups 4..7
+        // consume the second.  Every shuffle still broadcasts one packed
+        // value to the same sublane in all four row clusters.
+        [[unroll]] for (uint h = 0u; h < 2u; h++) {
+            const uint xpack = pc.x.blocks[xb].qs[h * 32u + lane];
+            const bool group_active = (group >> 2u) == h;
+            [[unroll]] for (uint j = 0u; j < 32u; j += 4u) {
+                const uint source_lane = (group & 3u) * 8u + (j >> 2u);
+                const uint xbits = subgroupShuffle(xpack, source_lane);
+                if (row_valid && group_active) {
+                    uint qpack = 0u;
+                    int local_xsum = 0;
+                    const uint ql_base = (group >> 1u) * 32u;
+                    const uint q_shift = (group & 1u) * 4u;
+                    [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                        const uint pos = j + k;
+                        const uint q4 =
+                            (uint(pc.w.blocks[wb].qs[ql_base + pos]) >>
+                             q_shift) & 15u;
+                        const uint q5 = q4 +
+                            ((uint(pc.w.blocks[wb].qh[pos]) & (1u << group)) != 0u
+                                 ? 16u : 0u);
+                        qpack |= (q5 & 255u) << (8u * k);
+                        const int xv = int(int8_t((xbits >> (8u * k)) & 255u));
+                        local_xsum += xv;
+                    }
+                    weighted += dotPacked4x8EXT(int(qpack), int(xbits));
+                    xsum += local_xsum;
+                }
+            }
+        }
+
+        if (row_valid) {
+            uint sc;
+            uint mn;
+            if (group < 4u) {
+                sc = uint(pc.w.blocks[wb].scales[group] & 63u);
+                mn = uint(pc.w.blocks[wb].scales[group + 4u] & 63u);
+            } else {
+                sc = uint(pc.w.blocks[wb].scales[group + 4u] & 15u) |
+                     (uint(pc.w.blocks[wb].scales[group - 4u] >> 6u) << 4u);
+                mn = uint(pc.w.blocks[wb].scales[group + 4u] >> 4u) |
+                     (uint(pc.w.blocks[wb].scales[group] >> 6u) << 4u);
+            }
+            const float d = f16_bits(pc.w.blocks[wb].d) * float(sc);
+            const float minv = f16_bits(pc.w.blocks[wb].dmin) * float(mn);
+            const float local = (d * float(weighted) -
+                                 minv * float(xsum)) * xd;
+            const float cluster_sum = subgroupClusteredAdd(local, 8u);
+            if (sublane == 0u) sumf += cluster_sum;
+        }
+    }
+    if (row_valid && sublane == 0u)
+        pc.dst.data[tok * pc.out_dim + row] = sumf;
+}

@@ -1,0 +1,45 @@
+// Qwen4Exp text MRoPE.  The model uses ROPE_TYPE_MROPE with NEOX pairing:
+// the first rotary half is paired with the second rotary half.  All text
+// sections use the same position, so the multi-section operation reduces to
+// this one position per token/head row.  This shader is intentionally
+// separate from vk_rope_tail.comp, whose adjacent-pair tail layout belongs
+// to DeepSeek V4.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) buffer RefF32W { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32W x;      // f32 rows [n_tok * n_head][head_dim]
+    uint n_dims;    // Qwen rotary dimensions (64)
+    uint pos;       // first token position
+    uint head_dim;  // row length
+    uint n_head;    // heads per token
+    float freq_base;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint lane = gl_LocalInvocationID.x;
+    if (pc.n_dims == 0u || (pc.n_dims & 1u) != 0u ||
+        pc.n_dims > pc.head_dim || pc.n_head == 0u)
+        return;
+
+    const uint base = row * pc.head_dim;
+    const uint token = row / pc.n_head;
+    const float position = float(pc.pos + token);
+    const uint rot_half = pc.n_dims / 2u;
+    for (uint i = lane; i < rot_half; i += 32u) {
+        const float theta = position *
+            pow(pc.freq_base, -2.0f * float(i) / float(pc.n_dims));
+        const float c = cos(theta);
+        const float s = sin(theta);
+        const float a = pc.x.data[base + i];
+        const float b = pc.x.data[base + i + rot_half];
+        pc.x.data[base + i] = a * c - b * s;
+        pc.x.data[base + i + rot_half] = a * s + b * c;
+    }
+}

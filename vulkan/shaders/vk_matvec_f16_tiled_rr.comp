@@ -1,0 +1,115 @@
+// vk_matvec_f16_tiled_rr.comp — F16-weight GEMM with configurable
+// (rows, tokens) register blocking (AUDIT-2026-10-10 §5 D1).
+//
+// Generalizes vk_matvec_f16_tiled.comp (RR=2 rows x TR=32 tokens) to a
+// spec-constant (RR, TR) tile so the island can sweep the weight-reuse /
+// activation-reuse trade-off per shape.  The per-element arithmetic is the
+// production one:
+//
+//   * same lane -> K mapping: lane owns the 4 f16 values of the u64 at
+//     offset (row*in_dim + base)/4 + lane, for base stepping by 128;
+//   * same `acc += dot(f16x4(wq), xvec4)` order over increasing base;
+//   * same scalar tail mapping (e0 = main_end + lane; e0 += 32) with the
+//     same f16->f32 widening;
+//   * same per-(row, token) subgroupAdd(32) tree and lane-0 store.
+//
+// Only the register tile changes: RR rows per wave (decoded weights reused
+// for every token) and TR tokens per wave (each activation vec4 loaded once
+// and reused by every row).  Bit-exact by construction vs
+// vk_matvec_f16.comp / vk_matvec_f16_tiled.comp.
+//
+// Grid: (ceil(out_dim/RR), ceil(n_tok/TR), 1).  Register budget:
+// RR*TR accumulators + RR weight vec4s; keep RR*TR <= ~64 for occupancy.
+//
+// Push constant: 48 B, same layout as vk_matvec_f16.comp.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t data[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t data[]; };
+layout(buffer_reference, std430) readonly buffer RefF32 { vec4 data[]; };
+layout(buffer_reference, std430) buffer RefF32W { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefU64  w64;    // f16 weights, uint64 view (4 halfs per u64)
+    RefU16  w16;    // f16 weights, uint16 view (tail)
+    RefF32  x;      // f32 activations (n_tok x in_dim), vec4 view
+    RefF32W dst;    // f32 output (n_tok x out_dim)
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint TR = 32u; // tokens per wave
+layout(constant_id = 1) const uint RR = 2u;  // output rows per wave
+
+vec4 f16x4_to_f32(uint64_t q) {
+    const uvec2 halves = unpackUint2x32(q);
+    return vec4(unpackFloat2x16(halves.x), unpackFloat2x16(halves.y));
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row_base = gl_WorkGroupID.x * RR;
+    const uint tile = gl_WorkGroupID.y;
+    const uint t0 = tile * TR;
+    if (row_base >= pc.out_dim || t0 >= pc.n_tok) return;
+    const uint n_tok = min(pc.n_tok - t0, TR);
+
+    float acc[RR][TR];
+    [[unroll]] for (uint r = 0u; r < RR; r++)
+        [[unroll]] for (uint t = 0u; t < TR; t++)
+            acc[r][t] = 0.0f;
+
+    const uint main_end = pc.in_dim & ~127u;
+    for (uint base = 0u; base < main_end; base += 128u) {
+        vec4 wv[RR];
+        [[unroll]] for (uint r = 0u; r < RR; r++) {
+            const uint row = row_base + r;
+            wv[r] = row < pc.out_dim
+                ? f16x4_to_f32(pc.w64.data[(row * pc.in_dim + base) / 4u + lane])
+                : vec4(0.0f);
+        }
+        for (uint t = 0u; t < n_tok; t++) {
+            const vec4 xv = pc.x.data
+                [((t0 + t) * pc.in_dim + base) / 4u + lane];
+            [[unroll]] for (uint r = 0u; r < RR; r++)
+                acc[r][t] += dot(wv[r], xv);
+        }
+    }
+
+    if (pc.in_dim > main_end) {
+        for (uint t = 0u; t < n_tok; t++) {
+            const uint xrow = (t0 + t) * pc.in_dim;
+            for (uint e0 = main_end + lane; e0 < pc.in_dim; e0 += 32u) {
+                const float xv = pc.x.data[(xrow + e0) / 4u][e0 % 4u];
+                [[unroll]] for (uint r = 0u; r < RR; r++) {
+                    const uint row = row_base + r;
+                    if (row < pc.out_dim)
+                        acc[r][t] += float(unpackFloat2x16(
+                            uint(pc.w16.data[row * pc.in_dim + e0])).x) * xv;
+                }
+            }
+        }
+    }
+
+    [[unroll]] for (uint r = 0u; r < RR; r++) {
+        const uint row = row_base + r;
+        if (row >= pc.out_dim) continue;
+        for (uint t = 0u; t < n_tok; t++) {
+            const float s = subgroupAdd(acc[r][t]);
+            if (lane == 0u)
+                pc.dst.data[(t0 + t) * pc.out_dim + row] = s;
+        }
+    }
+}

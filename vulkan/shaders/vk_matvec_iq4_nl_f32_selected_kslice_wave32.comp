@@ -1,0 +1,128 @@
+// vk_matvec_iq4_nl_f32_selected_kslice_wave32.comp — IQ4_NL selected
+// down-projection over a K-window of each weight row (TP-expert split).
+//
+// Wave32 by backend invariant ("Kernel dispatch geometry assumes a 32-lane
+// subgroup"; requiredSubgroupSize=32 is honored, while required-64 was
+// observed compiling Wave32 on this RADV for this shader class — NIR
+// api_subgroup_size: 32, zero exec_hi — so Wave64 lane layouts are NOT
+// used here).  One 32-lane wave computes one output row of one
+// (token, slot): 32 lanes x 8 K values cover 256 window values per
+// iteration with a single accumulation chain.
+//
+// The activation is the FULL F32 row (identical on both ranks); block b
+// of the window reads activation K values [(k_off+b)*32, +32).  Weights
+// are WINDOW-LOCAL by contract: block blk_local of the window lives at
+// (expert,row) * strides + blk_local, i.e. the caller provides the
+// window's blocks densely (pack-compact blobs in production; k_off=0 over
+// the full tensor needs no compaction since local==global there).  Byte
+// strides: pack rows (192 B) are not a whole number of 18 B blocks, so
+// block strides cannot express them.  The two ranks' partials SUM to the
+// full projection (only fp re-association differs).
+//
+// GGUF nibble pairing: value v<16 is the low nibble of qs[v], value v+16
+// the high nibble of qs[v]; codebook matches the reference decoder.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+struct block_iq4_nl { uint16_t d; uint8_t qs[16]; };
+
+layout(buffer_reference, std430) readonly buffer RefIQ4NL { block_iq4_nl blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefF32X4 { vec4 v[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) buffer RefF32Out { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefIQ4NL w;
+    RefF32X4 x;
+    RefU32 selected;
+    RefF32Out dst;
+    // Byte strides (see header comment).
+    uint64_t expert_stride_bytes;
+    uint64_t row_stride_bytes;
+    uint in_dim;
+    uint out_dim;
+    uint n_slots;
+    uint n_tokens;
+    uint n_total_experts;
+    uint k_off_blocks;
+    uint k_cnt_blocks;
+    uint local_pad0;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+const int kvalues_iq4nl[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113);
+
+float f16_bits(uint16_t bits) {
+    return unpackFloat2x16(uint(bits)).x;
+}
+
+// Eight (nibble, activation) products for one K-octet.
+float xs_dot(uint w0, uint w1, uint w2, uint w3, bool high,
+             float x0, float x1, float x2, float x3,
+             float x4, float x5, float x6, float x7) {
+    const uint n00 = high ? ((w0 >> 4u) & 15u) : (w0 & 15u);
+    const uint n01 = high ? ((w0 >> 12u) & 15u) : ((w0 >> 8u) & 15u);
+    const uint n10 = high ? ((w1 >> 4u) & 15u) : (w1 & 15u);
+    const uint n11 = high ? ((w1 >> 12u) & 15u) : ((w1 >> 8u) & 15u);
+    const uint n20 = high ? ((w2 >> 4u) & 15u) : (w2 & 15u);
+    const uint n21 = high ? ((w2 >> 12u) & 15u) : ((w2 >> 8u) & 15u);
+    const uint n30 = high ? ((w3 >> 4u) & 15u) : (w3 & 15u);
+    const uint n31 = high ? ((w3 >> 12u) & 15u) : ((w3 >> 8u) & 15u);
+    return float(kvalues_iq4nl[n00]) * x0 + float(kvalues_iq4nl[n01]) * x1 +
+           float(kvalues_iq4nl[n10]) * x2 + float(kvalues_iq4nl[n11]) * x3 +
+           float(kvalues_iq4nl[n20]) * x4 + float(kvalues_iq4nl[n21]) * x5 +
+           float(kvalues_iq4nl[n30]) * x6 + float(kvalues_iq4nl[n31]) * x7;
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row = gl_WorkGroupID.x;
+    const uint flat_id = gl_WorkGroupID.y;
+    if (flat_id >= pc.n_tokens * pc.n_slots) return;
+    const uint expert = pc.selected.v[flat_id];
+    if (expert >= pc.n_total_experts || row >= pc.out_dim) return;
+
+    // k_off is whole blocks, so within-block nibble positions are exact.
+    const uint k_end = pc.k_cnt_blocks * 32u;
+    const uint n_iters = (k_end + 255u) / 256u;
+    const uint act_base = flat_id * pc.in_dim;
+    const uint64_t row_base = uint64_t(pc.w) +
+                              uint64_t(expert) * pc.expert_stride_bytes +
+                              uint64_t(row) * pc.row_stride_bytes;
+
+    float acc = 0.0f;
+    for (uint it = 0u; it < n_iters; it++) {
+        const uint k0 = it * 256u + lane * 8u;
+        if (k0 >= k_end) break;
+        const uint k = pc.k_off_blocks * 32u + k0;
+        const uint blk_local = k0 / 32u;
+        const uint64_t ba = row_base + uint64_t(blk_local) * 18u;
+        const float d = f16_bits(RefU16(ba).v[0]);
+        const uint b0 = k0 % 16u;
+        const bool high = (k0 % 32u) >= 16u;
+        const vec4 x0 = pc.x.v[(act_base + k) / 4u];
+        const vec4 x1 = pc.x.v[(act_base + k) / 4u + 1u];
+        const uint uoff = b0 / 2u;
+        const uint w0 = uint(RefU16(ba + 2u).v[uoff]);
+        const uint w1 = uint(RefU16(ba + 2u).v[uoff + 1u]);
+        const uint w2 = uint(RefU16(ba + 2u).v[uoff + 2u]);
+        const uint w3 = uint(RefU16(ba + 2u).v[uoff + 3u]);
+        float s = xs_dot(w0, w1, w2, w3, high,
+                         x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w);
+        acc += s * d;
+    }
+
+    const float total = subgroupAdd(acc);
+    if (lane == 0u)
+        pc.dst.data[flat_id * pc.out_dim + row] = total;
+}

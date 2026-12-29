@@ -1,0 +1,45 @@
+// vk_qwen_int8_wmma_epilogue.comp — FP32 Q8 block-scale reduction.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_NV_explicit_typecast : require
+
+layout(buffer_reference, std430) readonly buffer RefI32 { int data[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t data[]; };
+layout(buffer_reference, std430) writeonly buffer RefF32 { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefI32 partial;   // signed int32 [blocks][Mp x Np]
+    RefU16 a_scale;   // fp16 [M x blocks]
+    RefU16 b_scale;   // fp16 [N x blocks]
+    RefF32 dst;       // FP32 [M x N]
+    uint m;
+    uint n;
+    uint mp;
+    uint np;
+    uint blocks;
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint linear = gl_GlobalInvocationID.x;
+    const uint total = pc.m * pc.n;
+    if (linear >= total) return;
+    const uint row = linear / pc.n;
+    const uint col = linear - row * pc.n;
+    float sum = 0.0f;
+    for (uint block = 0u; block < pc.blocks; block++) {
+        const int dot = pc.partial.data[
+            block * pc.mp * pc.np + row * pc.np + col];
+        const float as = unpackFloat2x16(uint(
+            pc.a_scale.data[row * pc.blocks + block])).x;
+        const float bs = unpackFloat2x16(uint(
+            pc.b_scale.data[col * pc.blocks + block])).x;
+        sum += float(dot) * as * bs;
+    }
+    pc.dst.data[linear] = sum;
+}

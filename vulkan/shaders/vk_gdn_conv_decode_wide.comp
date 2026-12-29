@@ -1,0 +1,122 @@
+// vk_gdn_conv_decode_wide.comp — one-token causal GDN projection convolution,
+// wide workgroup geometry.
+//
+// Identical math, tap order and history commit order to
+// vk_gdn_conv_decode.comp.  The only difference is the work decomposition:
+// one lane owns one channel inside a 128-lane workgroup
+// (grid = ceil(channels / 128)) instead of one single-lane workgroup per
+// channel.  Channel work is independent and there are no barriers, so the
+// output and the committed history are bit-identical to the per-channel
+// shader; the wide geometry just removes the 10240-workgroup launch overhead
+// of the decode path.
+//
+// The same shader serves the planar/batch path (qk_channels != 0): the
+// per-channel arithmetic and the destination plane addressing are unchanged.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 {
+    float data[];
+};
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefF32 qkv;
+    RefF32 conv1d;
+    RefF32Out history;
+    RefF32Out dst;
+    uint channels;
+    uint n_tokens;
+    uint conv_kernel;
+    uint dilation;
+    uint history_tokens;
+    // Zero keeps the legacy interleaved [token][Q|K|V] output. A non-zero
+    // value writes the batch recurrence's three token-major planes [Q][K][V].
+    uint qk_channels;
+    // Fixed stride of each plane. Batch workspaces use their capacity here,
+    // so a short final chunk still lands in the same Q/K/V views.
+    uint plane_tokens;
+    // Optional channel window (TP dense split): the dispatch covers
+    // [channel_offset, channel_offset + channel_count) of the full row;
+    // channel_count == 0 keeps the legacy full-row geometry. Rows
+    // (qkv/history/dst) stay `channels` wide.
+    uint channel_offset;
+    uint channel_count;
+} pc;
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+const uint CONV_LANES = 128u;
+
+float silu(float x) {
+    return x / (1.0f + exp(-x));
+}
+
+void main() {
+    const uint window = pc.channel_count != 0u
+        ? pc.channel_count : pc.channels;
+    const uint local =
+        gl_WorkGroupID.x * CONV_LANES + gl_LocalInvocationID.x;
+    const uint channel = pc.channel_offset + local;
+    if (local >= window || channel >= pc.channels || pc.n_tokens == 0u ||
+        pc.conv_kernel == 0u || pc.dilation == 0u ||
+        pc.history_tokens == 0u ||
+        (pc.qk_channels != 0u &&
+         (pc.plane_tokens == 0u || pc.n_tokens > pc.plane_tokens))) return;
+
+    const uint effective_history = (pc.conv_kernel - 1u) * pc.dilation;
+    if (pc.history_tokens != effective_history) return;
+
+    for (uint token = 0u; token < pc.n_tokens; token++) {
+        float acc = 0.0f;
+        for (uint tap = 0u; tap < pc.conv_kernel; tap++) {
+            const int source = int(effective_history + token) -
+                int((pc.conv_kernel - 1u - tap) * pc.dilation);
+            if (source < 0) continue;
+            float value = 0.0f;
+            if (uint(source) < pc.history_tokens) {
+                value = pc.history.data[uint(source) * pc.channels + channel];
+            } else {
+                const uint tok_idx = uint(source) - pc.history_tokens;
+                if (tok_idx < pc.n_tokens) {
+                    value = pc.qkv.data[tok_idx * pc.channels + channel];
+                }
+            }
+            acc += pc.conv1d.data[channel * pc.conv_kernel + tap] * value;
+        }
+        uint dst = token * pc.channels + channel;
+        if (pc.qk_channels != 0u) {
+            const uint value_channels = pc.channels - 2u * pc.qk_channels;
+            if (channel < pc.qk_channels) {
+                dst = token * pc.qk_channels + channel;
+            } else if (channel < 2u * pc.qk_channels) {
+                dst = pc.plane_tokens * pc.qk_channels +
+                      token * pc.qk_channels + (channel - pc.qk_channels);
+            } else {
+                dst = 2u * pc.plane_tokens * pc.qk_channels +
+                      token * value_channels +
+                      (channel - 2u * pc.qk_channels);
+            }
+        }
+        pc.dst.data[dst] = silu(acc);
+    }
+
+    // Commit the newest effective-history samples after all outputs have been
+    // computed. The input and history buffers are distinct, so this write is
+    // safe even when n_tokens is larger than one.
+    for (uint h = 0u; h < effective_history; h++) {
+        const uint source = h + pc.n_tokens;
+        if (source < pc.history_tokens) {
+            pc.history.data[h * pc.channels + channel] =
+                pc.history.data[source * pc.channels + channel];
+        } else {
+            const uint tok_idx = source - pc.history_tokens;
+            pc.history.data[h * pc.channels + channel] =
+                pc.qkv.data[tok_idx * pc.channels + channel];
+        }
+    }
+}

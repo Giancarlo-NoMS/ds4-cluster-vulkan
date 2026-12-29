@@ -1,0 +1,65 @@
+// Same-precision batched F32 matmul production path for the Qwen router.
+//
+// One workgroup owns one output row and four token rows.  The current F32
+// shader launches one Wave32 for every (output, token) pair and reloads the
+// same weight vec4 once per token.  This probe keeps the exact per-wave dot
+// and subgroup reduction order, but stages each 128-element weight tile once
+// in LDS for the four token subgroups.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { vec4 data[]; };
+layout(buffer_reference, std430) buffer RefF32W { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 w;      // f32 weights (out_dim x in_dim), vec4 view
+    RefF32 x;      // f32 activations (n_tok x in_dim), vec4 view
+    RefF32W dst;   // f32 output (n_tok x out_dim)
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    uint pad;
+} pc;
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+shared vec4 weight_tile[32]; // one 128-element tile for four token rows
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint token_row = gl_SubgroupID;
+    const uint row = gl_WorkGroupID.x;
+    const uint tok = gl_WorkGroupID.y * 4u + token_row;
+    if (row >= pc.out_dim) return;
+
+    const uint wrow = row * pc.in_dim;
+    const uint xrow = tok * pc.in_dim;
+    float sumf = 0.0f;
+    const uint main_end = pc.in_dim & ~127u;
+    for (uint base = 0u; base < main_end; base += 128u) {
+        /* Subgroup zero is the single producer for this row's weight tile. */
+        if (token_row == 0u)
+            weight_tile[lane] = pc.w.data[(wrow + base) / 4u + lane];
+        barrier();
+
+        if (tok < pc.n_tok) {
+            const vec4 xv = pc.x.data[(xrow + base) / 4u + lane];
+            sumf += dot(weight_tile[lane], xv);
+        }
+        /* Do not overwrite the tile until every consumer subgroup is done. */
+        barrier();
+    }
+
+    /* The real router has K=2560, but retain the production scalar tail for
+     * the API's general F32 contract. */
+    if (tok < pc.n_tok) {
+        for (uint e0 = main_end + lane; e0 < pc.in_dim; e0 += 32u) {
+            sumf += pc.w.data[(wrow + e0) / 4u][(wrow + e0) % 4u] *
+                    pc.x.data[(xrow + e0) / 4u][(xrow + e0) % 4u];
+        }
+        const float tot = subgroupAdd(sumf);
+        if (lane == 0u)
+            pc.dst.data[tok * pc.out_dim + row] = tot;
+    }
+}

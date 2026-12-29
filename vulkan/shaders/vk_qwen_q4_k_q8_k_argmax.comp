@@ -1,0 +1,163 @@
+// Qwen4Exp Q4_K x Q8_K greedy output head fused with argmax.
+// Stage 0 computes 32 vocabulary rows per Wave32 and stores only one
+// (value,index) winner per tile.  Each four-row sub-tile uses the same
+// cluster-of-eight reduction as vk_matvec_q4_k_q8_k_dp4_rows4, preserving
+// the legacy matvec's F32 association for close logits.  Stage 1 reduces
+// those winners, so the normal greedy path never materializes the vocabulary
+// logits buffer.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+struct block_q4_k {
+    uint16_t d;
+    uint16_t dmin;
+    uint8_t scales[12];
+    uint8_t qs[128];
+};
+struct block_q8_k {
+    float d;
+    int8_t qs[256];
+    int16_t bsums[16];
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ4K { block_q4_k blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefQ8K { block_q8_k blocks[]; };
+layout(buffer_reference, std430) buffer RefU32 { uint data[]; };
+layout(buffer_reference, std430) buffer RefI32 { int data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefQ4K w;
+    RefQ8K x;
+    RefU32 scratch;
+    RefI32 out_idx;
+    uint in_dim;
+    uint out_dim;
+    uint stage;
+    uint n_tiles;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+shared int sx_q[256];
+shared float sx_d;
+shared float cluster_value[4];
+shared uint cluster_row[4];
+
+float f16_bits(uint16_t bits) { return unpackFloat2x16(uint(bits)).x; }
+
+void q4_k_scale_min(uint group, uint8_t scales[12], out uint sc, out uint mn) {
+    if (group < 4u) {
+        sc = uint(scales[group]) & 63u;
+        mn = uint(scales[group + 4u]) & 63u;
+    } else {
+        sc = (uint(scales[group + 4u]) & 15u) |
+             ((uint(scales[group - 4u]) >> 6u) << 4u);
+        mn = (uint(scales[group + 4u]) >> 4u) |
+             ((uint(scales[group]) >> 6u) << 4u);
+    }
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    if (pc.stage == 0u) {
+        const uint tile = gl_WorkGroupID.x;
+        if (tile >= pc.n_tiles) return;
+        const uint blocks_per_row = pc.in_dim / 256u;
+        float tile_best = -3.402823466e+38f;
+        uint tile_row = 0u;
+        for (uint sub_tile = 0u; sub_tile < 8u; sub_tile++) {
+            const uint cluster = lane >> 3u;
+            const uint group = lane & 7u;
+            const uint row = tile * 32u + sub_tile * 4u + cluster;
+            const bool row_valid = row < pc.out_dim;
+            float sumf = 0.0f;
+
+            for (uint block = 0u; block < blocks_per_row; block++) {
+                if (lane == 0u)
+                    sx_d = pc.x.blocks[block].d;
+                for (uint i = lane; i < 256u; i += 32u)
+                    sx_q[i] = int(pc.x.blocks[block].qs[i]);
+                barrier();
+
+                if (row_valid) {
+                    const uint wb_index = row * blocks_per_row + block;
+                    const block_q4_k wb = pc.w.blocks[wb_index];
+                    uint sc, mn;
+                    q4_k_scale_min(group, wb.scales, sc, mn);
+                    const float d = f16_bits(wb.d) * sx_d * float(sc);
+                    const float minv = f16_bits(wb.dmin) * sx_d;
+                    const uint ql_base = (group >> 1u) * 32u;
+                    const uint q_shift = (group & 1u) * 4u;
+                    const uint x_base = group * 32u;
+                    for (uint j = 0u; j < 32u; j += 4u) {
+                        uint qpack = 0u;
+                        uint xbits = 0u;
+                        int xsum = 0;
+                        for (uint k = 0u; k < 4u; k++) {
+                            const uint q = (uint(wb.qs[ql_base + j + k]) >> q_shift) & 15u;
+                            const int xi = sx_q[x_base + j + k];
+                            qpack |= q << (8u * k);
+                            xbits |= (uint(xi) & 255u) << (8u * k);
+                            xsum += xi;
+                        }
+                        const int dot = dotPacked4x8EXT(qpack, int(xbits));
+                        sumf += d * float(dot) - minv * float(mn) * float(xsum);
+                    }
+                }
+                barrier();
+            }
+
+            const float total = subgroupClusteredAdd(sumf, 8u);
+            if ((lane & 7u) == 0u) {
+                cluster_value[cluster] = row_valid
+                    ? total : -3.402823466e+38f;
+                cluster_row[cluster] = row;
+            }
+            barrier();
+            if (lane == 0u) {
+                for (uint c = 0u; c < 4u; c++) {
+                    const float value = cluster_value[c];
+                    const uint candidate = cluster_row[c];
+                    if (value > tile_best ||
+                        (value == tile_best && candidate < tile_row)) {
+                        tile_best = value;
+                        tile_row = candidate;
+                    }
+                }
+            }
+            barrier();
+        }
+        if (lane == 0u) {
+            pc.scratch.data[2u * tile + 0u] = floatBitsToUint(tile_best);
+            pc.scratch.data[2u * tile + 1u] = tile_row;
+        }
+    } else {
+        float lmax = -3.402823466e+38f;
+        uint lidx = 0u;
+        for (uint tile = lane; tile < pc.n_tiles; tile += 32u) {
+            const float value = uintBitsToFloat(
+                pc.scratch.data[2u * tile + 0u]);
+            const uint idx = pc.scratch.data[2u * tile + 1u];
+            if (value > lmax || (value == lmax && idx < lidx)) {
+                lmax = value;
+                lidx = idx;
+            }
+        }
+        const float wmax = subgroupMax(lmax);
+        const bool valid_lane = lane < pc.n_tiles;
+        uint key = 0xFFFFFFFFu;
+        if (valid_lane && lmax == wmax)
+            key = (lidx << 5u) | lane;
+        const uint winner = subgroupMin(key);
+        if (lane == (winner & 31u) && winner != 0xFFFFFFFFu)
+            pc.out_idx.data[0] = int(winner >> 5u);
+    }
+}

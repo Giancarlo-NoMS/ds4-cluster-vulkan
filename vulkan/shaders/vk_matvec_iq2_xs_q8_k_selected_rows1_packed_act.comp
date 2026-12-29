@@ -1,0 +1,156 @@
+// One-row-per-workgroup IQ2_XS selected gate/up kernel for M=1 decode probes.
+//
+// This is a benchmark-only skinny-GEMV geometry variant.  It consumes the
+// same IQ2_XS and packed Q8_K bytes as the promoted rows4 shader and keeps the
+// integer decode, scale grouping, and 0.125 epilogue unchanged.  One complete
+// Wave32 owns one output row; each lane owns one IQ2 code (eight decoded
+// values), and the 32 lane sums are reduced once per K=256 block.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_GOOGLE_include_directive : require
+
+struct block_iq2_xs {
+    uint16_t d;
+    uint16_t qs[32];
+    uint8_t scales[8];
+};
+
+struct block_q8_k_packed {
+    float d;
+    uint qs[64];
+    int16_t bsums[16];
+};
+
+layout(buffer_reference, std430) readonly buffer RefIQ2XS { block_iq2_xs blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefQ8KPacked { block_q8_k_packed blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) buffer RefF32Out { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefIQ2XS w;
+    RefQ8KPacked x;
+    RefU32 selected;
+    RefF32Out dst;
+    uint64_t expert_stride_blocks;
+    uint in_dim;
+    uint out_dim;
+    uint n_slots;
+    uint n_tokens;
+    uint n_total_experts;
+    RefU64 expert_bases;
+    uint use_expert_bases;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+#include "iq2xs_tables.inc"
+
+shared uint sx_q_packed[64];
+shared float sx_d;
+shared uint s_expert;
+shared uint sw_qs[32];
+shared uint sw_scales[8];
+shared uint sw_d;
+
+float f16_bits(uint16_t bits) {
+    return unpackFloat2x16(uint(bits)).x;
+}
+
+uint iq2xs_signs(uint sign_code) {
+    return sign_code ^ ((bitCount(sign_code) & 1u) << 7u);
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row = gl_WorkGroupID.x;
+    const uint flat_id = gl_WorkGroupID.y;
+    const bool row_valid = row < pc.out_dim &&
+                           flat_id < pc.n_tokens * pc.n_slots;
+    const uint token = flat_id / pc.n_slots;
+    const uint blocks_per_row = pc.in_dim / 256u;
+    const uint x_block = token * blocks_per_row;
+
+    if (lane == 0u)
+        s_expert = pc.selected.v[flat_id];
+    barrier();
+    const uint expert = s_expert;
+    const bool expert_valid = expert < pc.n_total_experts;
+    float sumf = 0.0f;
+
+    for (uint block = 0u; block < blocks_per_row; block++) {
+        const uint xb = x_block + block;
+        if (lane == 0u)
+            sx_d = pc.x.blocks[xb].d;
+        sx_q_packed[lane] = pc.x.blocks[xb].qs[lane];
+        sx_q_packed[32u + lane] = pc.x.blocks[xb].qs[32u + lane];
+
+        if (row_valid && expert_valid) {
+            const uint row_block = row * blocks_per_row + block;
+            if (pc.use_expert_bases != 0u) {
+                const uint64_t addr = pc.expert_bases.v[expert] +
+                    uint64_t(row_block) * 74u;
+                RefIQ2XS rb = RefIQ2XS(addr);
+                sw_qs[lane] = uint(rb.blocks[0].qs[lane]);
+                if (lane < 8u)
+                    sw_scales[lane] = uint(rb.blocks[0].scales[lane]);
+                if (lane == 0u)
+                    sw_d = uint(rb.blocks[0].d);
+            } else {
+                const uint block_index = expert * uint(pc.expert_stride_blocks) +
+                    row_block;
+                sw_qs[lane] = uint(pc.w.blocks[block_index].qs[lane]);
+                if (lane < 8u)
+                    sw_scales[lane] = uint(pc.w.blocks[block_index].scales[lane]);
+                if (lane == 0u)
+                    sw_d = uint(pc.w.blocks[block_index].d);
+            }
+        }
+        barrier();
+
+        if (row_valid && expert_valid) {
+            const uint c = lane;
+            const uint packed16 = sw_qs[c];
+            const uint grid_index = packed16 & 511u;
+            const uint signs = iq2xs_signs(packed16 >> 9u);
+            const uint64_t grid = IQ2XS_GRID[grid_index];
+            const uint glw = uint(grid & 0xffffffffu);
+            const uint ghw = uint(grid >> 32u);
+            const uint sb = sw_scales[c >> 2u];
+            const int scale = int(2u *
+                ((c & 3u) < 2u ? (sb & 15u) : (sb >> 4u)) + 1u);
+            const uint xbits0 = sx_q_packed[c * 2u];
+            const uint xbits1 = sx_q_packed[c * 2u + 1u];
+            uint qpack0 = 0u;
+            uint qpack1 = 0u;
+            for (uint k = 0u; k < 4u; k++) {
+                const int b0 = int((glw >> (8u * k)) & 255u);
+                const int b1 = int((ghw >> (8u * k)) & 255u);
+                const int s0 = (signs & (1u << k)) != 0u ? -b0 : b0;
+                const int s1 = (signs & (1u << (k + 4u))) != 0u
+                    ? -b1 : b1;
+                qpack0 |= (uint(s0) & 255u) << (8u * k);
+                qpack1 |= (uint(s1) & 255u) << (8u * k);
+            }
+            const int lane_sum = (dotPacked4x8EXT(int(qpack0), int(xbits0)) +
+                                  dotPacked4x8EXT(int(qpack1), int(xbits1))) * scale;
+            const int block_sum = subgroupAdd(lane_sum);
+            if (lane == 0u) {
+                const float d = f16_bits(uint16_t(sw_d)) * sx_d;
+                sumf += d * float(block_sum);
+            }
+        }
+        barrier();
+    }
+
+    if (row_valid && expert_valid && lane == 0u)
+        pc.dst.data[flat_id * pc.out_dim + row] = sumf * 0.125f;
+}

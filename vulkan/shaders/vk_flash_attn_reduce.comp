@@ -1,0 +1,67 @@
+// vk_flash_attn_reduce.comp — merge the 32 split-K partials of one head.
+//
+// Mirrors Metal kernel_flash_attn_ext_vec_reduce (NWG=32, DV=512): one
+// workgroup of 1024 threads per head; lane l = split index, wave w owns
+// float4 slots i in {w, w+32, w+64, w+96} of the 128-slot output row.
+// Each lane computes ms = exp(M_l - M_max) from its own split's stats and
+// reduces out*ms and S*ms with subgroup ops (no shared memory needed).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(buffer_reference, std430) readonly buffer Bf32 { float v[]; };
+layout(buffer_reference, std430) buffer Bf32w { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    Bf32  scratch;  // partials: [n_head][512*32 floats + 2*32 (S,M)]
+    Bf32w dst;      // f32 [n_head][512]
+    uint n_head;
+    uint n_splits;  // valid split count (grid_y of the split stage);
+                    // lanes >= n_splits are empty partials
+    uint pad[2];
+} pc;
+
+layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint head = gl_WorkGroupID.x;
+    if (head >= pc.n_head) return;
+    const uint lane = tid & 31u;   /* split index */
+    const uint w    = tid >> 5u;   /* output wave */
+
+    const uint hbase = head * (512u * 32u + 64u);
+    /* Empty splits (lane >= n_splits: the split grid was sized
+     * ceil(n_keys/32) < 32) contribute M = -FLT_MAX/2, S = 0 so they
+     * never corrupt M_max and their (garbage) out slots multiply by
+     * exp(-huge) = 0. */
+    const bool valid = lane < pc.n_splits;
+    const float S_l = valid
+        ? pc.scratch.v[hbase + 512u * 32u + 2u * lane + 0u] : 0.0f;
+    const float M_l = valid
+        ? pc.scratch.v[hbase + 512u * 32u + 2u * lane + 1u]
+        : -3.4028234e38f;
+
+    const float M_max = subgroupMax(M_l);
+    const float ms = exp(M_l - M_max);
+    const float S_tot = subgroupAdd(S_l * ms);
+    const float inv = S_tot == 0.0f ? 0.0f : 1.0f / S_tot;
+
+    const uint out_off = hbase;    for (uint i = w; i < 128u; i += 32u) {
+        const uint b = out_off + 4u * (i * 32u + lane);
+        const vec4 p = vec4(pc.scratch.v[b + 0u], pc.scratch.v[b + 1u],
+                            pc.scratch.v[b + 2u], pc.scratch.v[b + 3u]);
+        const vec4 red = subgroupAdd(p * ms);
+        if (lane == 0u) {
+            const uint db = head * 512u + 4u * i;
+            pc.dst.v[db + 0u] = red.x * inv;
+            pc.dst.v[db + 1u] = red.y * inv;
+            pc.dst.v[db + 2u] = red.z * inv;
+            pc.dst.v[db + 3u] = red.w * inv;
+        }
+    }
+}

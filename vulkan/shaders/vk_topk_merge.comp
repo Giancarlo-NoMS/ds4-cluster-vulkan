@@ -1,0 +1,122 @@
+// vk_topk_merge.comp — merge stage of the DS4 top-k selection, mirror of
+// Metal kernel_argsort_merge_f32_i32_desc.
+//
+// Each workgroup merges two sorted index runs [start, start+len) and
+// [start+len, start+2*len) of one token row into dst[start + k]. MT threads
+// each claim a contiguous output chunk and find its partition via binary
+// search on the two run fronts (descending order), then walk the merge
+// front in registers. dst stride is top_k on the final pass (selected
+// buffer) and work_width on the ping-pong scratch passes.
+//
+// MT is a specialization constant (host: min(len, 512), like Metal).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(constant_id = 0) const uint MT = 256u;
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32R { uint v[]; };
+layout(buffer_reference, std430) buffer RefU32W { uint v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 src0;   // f32 [n_tokens][ne00] scores
+    RefU32R tmp;   // u32 [n_tokens][ne0] sorted runs (scratch)
+    RefU32W dst;   // u32 [n_tokens][top_k or ne0] merged output
+    uint ne00;     // row length (n_comp)
+    uint ne01;     // n_tokens
+    uint nb01;     // score row stride, bytes
+    uint ne0;      // work_width (scratch row stride in u32)
+    uint top_k;    // final top_k (dst row stride in u32)
+    uint len;      // run length
+} pc;
+
+layout(local_size_x_id = 0) in;
+
+void main() {
+    const uint gid = gl_WorkGroupID.x;
+    const uint im = gid / pc.ne01;      /* merge index */
+    const uint i01 = gid % pc.ne01;     /* token */
+    const uint tid = gl_LocalInvocationID.x;
+    const uint ntx = gl_WorkGroupSize.x;
+
+    const uint start = im * (2u * pc.len);
+
+    const uint len0 = min(pc.len, pc.ne0 > start ? pc.ne0 - start : 0u);
+    const uint len1 = min(pc.len, pc.ne0 > start + pc.len ? pc.ne0 - (start + pc.len) : 0u);
+    const uint total = len0 + len1;
+
+    const uint tmp_stride = pc.ne0;
+    const uint dst_stride = pc.top_k;
+
+    if (total == 0u) return;
+
+    const uint chunk = (total + ntx - 1u) / ntx;
+    const uint k0 = tid * chunk;
+    const uint k1 = min(min(k0 + chunk, total), pc.top_k);
+
+    if (k0 >= pc.top_k || k0 >= total) return;
+
+    uint low = k0 > len1 ? k0 - len1 : 0u;
+    uint high = min(k0, len0);
+
+    /* binary-search partition (i, j): i from tmp0, j from tmp1, i + j = k0 */
+    while (low < high) {
+        const uint mid = (low + high) >> 1u;
+        const uint idx0 = pc.tmp.v[i01 * tmp_stride + start + mid];
+        const uint idx1 = pc.tmp.v[i01 * tmp_stride + start + pc.len + (k0 - mid - 1u)];
+        const float val0 = pc.src0.v[i01 * (pc.nb01 >> 2u) + idx0];
+        const float val1 = pc.src0.v[i01 * (pc.nb01 >> 2u) + idx1];
+        if (val0 >= val1) {
+            low = mid + 1u;
+        } else {
+            high = mid;
+        }
+    }
+
+    uint i = low;
+    uint j = k0 - i;
+
+    uint idx0 = 0u;
+    float val0 = 0.0f;
+    if (i < len0) {
+        idx0 = pc.tmp.v[i01 * tmp_stride + start + i];
+        val0 = pc.src0.v[i01 * (pc.nb01 >> 2u) + idx0];
+    }
+    uint idx1 = 0u;
+    float val1 = 0.0f;
+    if (j < len1) {
+        idx1 = pc.tmp.v[i01 * tmp_stride + start + pc.len + j];
+        val1 = pc.src0.v[i01 * (pc.nb01 >> 2u) + idx1];
+    }
+
+    uint base = start + i01 * dst_stride;
+
+    for (uint k = k0; k < k1; ) {
+        if (i >= len0) {
+            while (k < k1) { pc.dst.v[base + k++] = pc.tmp.v[i01 * tmp_stride + start + pc.len + j++]; }
+            break;
+        }
+        if (j >= len1) {
+            while (k < k1) { pc.dst.v[base + k++] = pc.tmp.v[i01 * tmp_stride + start + i++]; }
+            break;
+        }
+        uint out_idx;
+        if (val0 >= val1) {
+            out_idx = idx0;
+            ++i;
+            if (i < len0) {
+                idx0 = pc.tmp.v[i01 * tmp_stride + start + i];
+                val0 = pc.src0.v[i01 * (pc.nb01 >> 2u) + idx0];
+            }
+        } else {
+            out_idx = idx1;
+            ++j;
+            if (j < len1) {
+                idx1 = pc.tmp.v[i01 * tmp_stride + start + pc.len + j];
+                val1 = pc.src0.v[i01 * (pc.nb01 >> 2u) + idx1];
+            }
+        }
+        pc.dst.v[base + k++] = out_idx;
+    }
+}

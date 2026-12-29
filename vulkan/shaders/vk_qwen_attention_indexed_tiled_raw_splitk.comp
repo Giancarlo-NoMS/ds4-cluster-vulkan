@@ -1,0 +1,151 @@
+// vk_qwen_attention_indexed_tiled_raw_splitk.comp — QSA split-K stage-1
+// partials reading the raw packed-BF16 K/V cache through selected[].
+//
+// Identical math, tile order and per-slot online-softmax order to
+// vk_qwen_attention_indexed_tiled_compact_splitk.comp.  The only difference
+// is the tile source: instead of a pre-gathered [selected_slot][kv_head]
+// compact scratch, each slot row is addressed through the selected[] index
+// list directly in the raw cache.  This removes the gather dispatch and the
+// 2.1 MB compact round trip at the cost of one indexed load per tile word.
+// The gather only copies BF16 bits, so the partials are bit-identical to
+// the gather+compact split-K path; the stage-2 reduce is unchanged.
+//
+// A workgroup owns one (KV head, slot split) and 12 query heads (one per
+// Wave32).  Partial layout (float):
+//   partial_o[(head * n_splits + split) * HD + d]
+//   partial_ml[(head * n_splits + split) * 2 + {0=m, 1=l}]
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 q;
+    RefU32 raw_key;
+    RefU32 raw_value;
+    RefU32 selected;
+    RefF32W partial_o;
+    RefF32W partial_ml;
+    uint n_head;
+    uint n_head_kv;
+    uint kv_head_base;   /* global KV head owned by this rank (0/1) */
+    uint kv_heads_total; /* global KV head count (raw-cache stride) */
+    uint head_dim;
+    uint n_selected;
+    uint n_splits;
+    uint split_chunk;
+    float scale;
+} pc;
+
+layout(local_size_x = 384, local_size_y = 1, local_size_z = 1) in;
+
+const uint TILE_SLOTS = 16u;
+const uint HD = 256u;
+const uint WORDS_PER_ROW = HD / 2u;
+const uint TILE_WORDS = TILE_SLOTS * WORDS_PER_ROW;
+
+shared uint k_tile[TILE_WORDS];
+shared uint v_tile[TILE_WORDS];
+
+float bf16_from_word(uint word, uint half_idx) {
+    return uintBitsToFloat((word >> (half_idx * 16u)) << 16u);
+}
+
+void main() {
+    const uint local = gl_LocalInvocationID.x;
+    const uint wave = local >> 5u;
+    const uint lane = local & 31u;
+    const uint wg = gl_WorkGroupID.x;
+    const uint kv_local = wg / pc.n_splits;
+    const uint split = wg - kv_local * pc.n_splits;
+    const uint kv_head = pc.kv_head_base + kv_local;
+    const uint head = kv_local * (pc.n_head / pc.n_head_kv) + wave;
+
+    /* E4c.2: generalized to any (n_head, n_head_kv) with the production
+     * 12-waves-per-KV-head structure; (24,2) is byte-identical (wave < 12,
+     * head = kv*12+wave).  The E4c.4 window keeps n_head/n_head_kv local
+     * (12/1) and passes kv_head_base/kv_heads_total so the raw cache read
+     * uses the global [slot][n_kv][HD] stride. */
+    if (pc.n_head == 0u || pc.n_head_kv == 0u ||
+        pc.n_head % pc.n_head_kv != 0u || pc.head_dim != HD ||
+        pc.kv_heads_total == 0u ||
+        kv_head >= pc.kv_heads_total ||
+        wave >= pc.n_head / pc.n_head_kv || head >= pc.n_head)
+        return;
+
+    const uint slot_begin = split * pc.split_chunk;
+    const uint slot_end = min(slot_begin + pc.split_chunk, pc.n_selected);
+
+    const uint qbase = head * HD;
+    float qv[8];
+    float accum[8];
+    for (uint i = 0u; i < 8u; ++i) {
+        qv[i] = pc.q.v[qbase + lane * 8u + i];
+        accum[i] = 0.0f;
+    }
+
+    float m = -3.402823466e+38f;
+    float l = 0.0f;
+
+    for (uint tile_start = slot_begin; tile_start < slot_end;
+         tile_start += TILE_SLOTS) {
+        barrier();
+
+        for (uint i = local; i < TILE_WORDS; i += 384u) {
+            const uint slot = i / WORDS_PER_ROW;
+            const uint word = i - slot * WORDS_PER_ROW;
+            const uint absolute_slot = tile_start + slot;
+            if (absolute_slot < slot_end) {
+                const uint raw_slot = pc.selected.v[absolute_slot];
+                const uint src =
+                    (raw_slot * pc.kv_heads_total + kv_head) * WORDS_PER_ROW +
+                    word;
+                k_tile[i] = pc.raw_key.v[src];
+                v_tile[i] = pc.raw_value.v[src];
+            } else {
+                k_tile[i] = 0u;
+                v_tile[i] = 0u;
+            }
+        }
+        barrier();
+
+        const uint slots = min(TILE_SLOTS, slot_end - tile_start);
+        for (uint s = 0u; s < TILE_SLOTS; ++s) {
+            if (s >= slots) break;
+            const uint base = s * WORDS_PER_ROW + lane * 4u;
+            float dot = 0.0f;
+            for (uint w = 0u; w < 4u; ++w) {
+                const uint packed = k_tile[base + w];
+                dot += qv[w * 2u + 0u] * bf16_from_word(packed, 0u);
+                dot += qv[w * 2u + 1u] * bf16_from_word(packed, 1u);
+            }
+            const float score = subgroupAdd(dot) * pc.scale;
+            const uint vbase = s * WORDS_PER_ROW + lane * 4u;
+            const float new_m = max(m, score);
+            const float alpha = exp(m - new_m);
+            const float beta = exp(score - new_m);
+            l = alpha * l + beta;
+            for (uint w = 0u; w < 4u; ++w) {
+                const uint packed = v_tile[vbase + w];
+                const float a = bf16_from_word(packed, 0u);
+                const float b = bf16_from_word(packed, 1u);
+                accum[w * 2u + 0u] = alpha * accum[w * 2u + 0u] + beta * a;
+                accum[w * 2u + 1u] = alpha * accum[w * 2u + 1u] + beta * b;
+            }
+            m = new_m;
+        }
+    }
+
+    const uint po_base = (head * pc.n_splits + split) * HD;
+    for (uint i = 0u; i < 8u; ++i)
+        pc.partial_o.v[po_base + lane * 8u + i] = accum[i];
+    if (lane == 0u) {
+        const uint ml = (head * pc.n_splits + split) * 2u;
+        pc.partial_ml.v[ml + 0u] = m;
+        pc.partial_ml.v[ml + 1u] = l;
+    }
+}

@@ -1,0 +1,91 @@
+// vk_indexer_score_one.comp — decode (single-token) indexer score builder.
+//
+// Mirrors Metal kernel_dsv4_indexer_score_one_direct exactly: one workgroup
+// of 128 threads (4 wave32 simdgroups) per compressed row; the row's 128
+// floats are staged in shared memory once, then for every 4 heads the
+// simdgroup's own head is dotted lane-wise (float4 per lane, fp32), reduced
+// with simd_sum, and thread 0 accumulates max(0,s)*(w[head]*scale) over the
+// 4 per-simdgroup partials. score[row] = sum_h relu(dot(q[h], comp[row]))*w[h]*scale.
+//
+// No f16 rounding on this path (Metal reads q as float4 directly); no
+// visibility mask (the decode graph masks upstream). Requires head_dim ==
+// 128 and n_head % 4 == 0 (DS4F: 64 x 128; GLM: 32 x 128); other shapes
+// return 0 from the wrapper.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 q;       // f32 [n_tokens][n_head][head_dim] (n_tokens == 1 here)
+    RefF32 w;       // f32 [n_tokens][n_head]
+    RefF32 comp;    // f32 [n_comp][head_dim]
+    RefF32W scores; // f32 [n_comp]  (row stride == n_comp for n_tokens == 1)
+    uint n_comp;
+    uint n_tokens;
+    uint n_head;
+    uint head_dim;
+    uint pos0;
+    uint ratio;
+    uint q_token_stride;  // bytes
+    uint q_head_stride;   // bytes
+    uint w_token_stride;  // bytes
+    uint comp_row_stride; // bytes
+    uint score_token_stride; // bytes
+    float scale;
+} pc;
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+shared float ktg[128];
+shared float psum[4];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sg = gl_SubgroupID;
+    if (row >= pc.n_comp) return;
+
+    if (tid < 128u) {
+        ktg[tid] = pc.comp.v[row * (pc.comp_row_stride >> 2u) + tid];
+    }
+    barrier();
+
+    float acc = 0.0f;
+    const uint qh_stride = pc.q_head_stride >> 2u;
+
+    for (uint head0 = 0u; head0 < pc.n_head; head0 += 4u) {
+        const uint head = head0 + sg;
+        const uint qbase = head * qh_stride;
+
+        /* lane-wise float4 dot over the 128-dim row (32 lanes x 4) */
+        const uint b = 4u * lane;
+        const vec4 qv = vec4(pc.q.v[qbase + b + 0u], pc.q.v[qbase + b + 1u],
+                             pc.q.v[qbase + b + 2u], pc.q.v[qbase + b + 3u]);
+        const vec4 kv = vec4(ktg[b + 0u], ktg[b + 1u], ktg[b + 2u], ktg[b + 3u]);
+        float s = dot(qv, kv);
+        s = subgroupAdd(s);
+
+        if (lane == 0u) {
+            const float wv = pc.w.v[head];
+            psum[sg] = max(s, 0.0f) * (wv * pc.scale);
+        }
+        barrier();
+        if (tid == 0u) {
+            acc += psum[0u];
+            acc += psum[1u];
+            acc += psum[2u];
+            acc += psum[3u];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        pc.scores.v[row] = acc;
+    }
+}

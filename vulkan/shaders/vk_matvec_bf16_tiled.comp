@@ -1,0 +1,131 @@
+// vk_matvec_bf16_tiled.comp — BF16-weight GEMM with configurable
+// (rows, tokens) register blocking, extending vk_matvec_f16_tiled.comp to
+// BF16 weights (Qwen indexer q_proj/k_proj).
+//
+// The production generic kernel (vk_matvec_bf16.comp) is one wave32 per
+// (row, token): every BF16 weight row is re-read from DRAM once per token.
+// For [2560 -> 512] at M=128 that is 512 rows x 5120 B x 128 tokens =
+// ~335 MB of weight traffic per layer, which is why the indexer q_proj
+// costs ~2.9 ms/QSA layer.
+//
+// This kernel keeps the EXACT production arithmetic per output element:
+//
+//   * same lane -> K mapping: lane owns the 4 BF16 values of the u64 at
+//     offset (row*in_dim + base)/4 + lane, for base stepping by 128;
+//   * same `sumf += dot(bf16x4(wq), xvec4)` order over increasing base;
+//   * same scalar tail mapping (e0 = main_end + lane; e0 += 32) with the
+//     same bf16->f32 widening;
+//   * same per-(row, token) subgroupAdd(32) tree and lane-0 store.
+//
+// Only the register tile changes: RR rows per wave (weights decoded once
+// and reused for every token) and TR tokens per wave (each activation
+// vec4 loaded once and reused by every row).  Weight DRAM traffic scales
+// with 1/TR and activation L2 traffic with 1/RR; both are specialization
+// constants so the island can sweep the trade-off.
+//
+// Grid: (ceil(out_dim/RR), ceil(n_tok/TR)).  Register budget: RR*TR
+// accumulators plus RR weight vec4s.  Bit-exact by construction vs
+// vk_matvec_bf16.comp.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t data[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t data[]; };
+layout(buffer_reference, std430) readonly buffer RefF32 { vec4 data[]; };
+layout(buffer_reference, std430) buffer RefF32W { float data[]; };
+
+/* Same push layout as vk_matvec_bf16.comp (48 B). */
+layout(push_constant, std430) uniform PC {
+    RefU64  w64;    // BF16 weights, uint64 view (4 values per u64)
+    RefU16  w16;    // BF16 weights, uint16 view (tail)
+    RefF32  x;      // F32 activations (n_tok x in_dim), vec4 view
+    RefF32W dst;    // F32 output (n_tok x out_dim)
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint TR = 32u; // tokens per wave
+layout(constant_id = 1) const uint RR = 2u;  // output rows per wave
+
+float bf16_to_f32(uint v) {
+    return uintBitsToFloat((v & 0xffffu) << 16u);
+}
+
+vec4 bf16x4_to_f32(uint64_t q) {
+    const uvec2 words = unpackUint2x32(q);
+    return vec4(
+        bf16_to_f32(words.x),
+        bf16_to_f32(words.x >> 16u),
+        bf16_to_f32(words.y),
+        bf16_to_f32(words.y >> 16u));
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row_base = gl_WorkGroupID.x * RR;
+    const uint tile = gl_WorkGroupID.y;
+    const uint t0 = tile * TR;
+    if (row_base >= pc.out_dim || t0 >= pc.n_tok) return;
+    const uint n_tok = min(pc.n_tok - t0, TR);
+
+    /* RR x TR accumulators; (row, token) order per element is the
+     * production one. */
+    float acc[RR][TR];
+    [[unroll]] for (uint r = 0u; r < RR; r++)
+        [[unroll]] for (uint t = 0u; t < TR; t++)
+            acc[r][t] = 0.0f;
+
+    const uint main_end = pc.in_dim & ~127u;
+    for (uint base = 0u; base < main_end; base += 128u) {
+        vec4 wv[RR];
+        [[unroll]] for (uint r = 0u; r < RR; r++) {
+            const uint row = row_base + r;
+            wv[r] = row < pc.out_dim
+                ? bf16x4_to_f32(
+                      pc.w64.data[(row * pc.in_dim + base) / 4u + lane])
+                : vec4(0.0f);
+        }
+        for (uint t = 0u; t < n_tok; t++) {
+            const vec4 xv = pc.x.data
+                [((t0 + t) * pc.in_dim + base) / 4u + lane];
+            [[unroll]] for (uint r = 0u; r < RR; r++)
+                acc[r][t] += dot(wv[r], xv);
+        }
+    }
+
+    /* Scalar tail: in_dim % 128, same mapping as production. */
+    if (pc.in_dim > main_end) {
+        for (uint t = 0u; t < n_tok; t++) {
+            const uint xrow = (t0 + t) * pc.in_dim;
+            for (uint e0 = main_end + lane; e0 < pc.in_dim; e0 += 32u) {
+                const float xv = pc.x.data[(xrow + e0) / 4u][e0 % 4u];
+                [[unroll]] for (uint r = 0u; r < RR; r++) {
+                    const uint row = row_base + r;
+                    if (row < pc.out_dim)
+                        acc[r][t] += bf16_to_f32(
+                            uint(pc.w16.data[row * pc.in_dim + e0])) * xv;
+                }
+            }
+        }
+    }
+
+    /* Per-(row, token) subgroupAdd (same tree as production) + store. */
+    [[unroll]] for (uint t = 0u; t < TR; t++) {
+        if (t >= n_tok) break;
+        [[unroll]] for (uint r = 0u; r < RR; r++) {
+            const float s = subgroupAdd(acc[r][t]);
+            const uint row = row_base + r;
+            if (lane == 0u && row < pc.out_dim)
+                pc.dst.data[(t0 + t) * pc.out_dim + row] = s;
+        }
+    }
+}

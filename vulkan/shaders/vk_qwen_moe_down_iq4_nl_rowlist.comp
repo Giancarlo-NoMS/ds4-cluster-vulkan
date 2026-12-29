@@ -1,0 +1,113 @@
+// vk_qwen_moe_down_iq4_nl_rowlist.comp — Qwen expert-major down + combine.
+//
+// Mode 0 computes one IQ4_NL down row per list entry into entry-major
+// partials. Mode 1 collapses those partials back to the original token rows
+// in slot order. The slot-order combine preserves the existing
+// vk_hc_weighted_sum accumulation order and therefore its numerical contract.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+struct block_iq4_nl {
+    uint16_t d;
+    uint8_t qs[16];
+};
+
+struct block_q8_0 {
+    uint16_t d;
+    int8_t qs[32];
+};
+
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefIQ4NL { block_iq4_nl blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefQ8_0 { block_q8_0 blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+/* 104 B push constants. MUST match qwen_moe_rl_down_args_t. */
+layout(push_constant, std430) uniform PC {
+    RefU64 down_bases;
+    RefQ8_0 mid_q8;
+    RefU32 entries;
+    RefU32 offsets;
+    RefU32 entry_of;
+    RefF32 down_slots;
+    RefF32 partials;   /* token-major diagnostic/compatibility output */
+    RefF32 weights;
+    RefF32W dst;
+    uint down_row_bytes;
+    uint in_dim;
+    uint out_dim;
+    uint n_slots;
+    uint n_tokens;
+    uint n_total_experts;
+    uint n_owned;
+    uint mode;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+const int kvalues_iq4nl[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113);
+
+float f16_bits(uint16_t bits) {
+    return unpackFloat2x16(uint(bits)).x;
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint n_entries = pc.offsets.v[pc.n_owned];
+
+    if (pc.mode == 0u) {
+        const uint row = gl_WorkGroupID.x;
+        const uint entry_i = gl_WorkGroupID.y;
+        if (row >= pc.out_dim || entry_i >= n_entries) return;
+        const uint token = pc.entries.v[entry_i * 4u + 0u];
+        const uint slot = pc.entries.v[entry_i * 4u + 1u];
+        const uint expert = pc.entries.v[entry_i * 4u + 2u];
+        if (token >= pc.n_tokens || slot >= pc.n_slots ||
+            expert >= pc.n_total_experts) return;
+
+        const uint blocks_per_row = pc.in_dim / 32u;
+        const uint mid_block = (token * pc.n_slots + slot) * blocks_per_row;
+        float row_sum = 0.0f;
+        for (uint block = 0u; block < blocks_per_row; block++) {
+            const uint64_t addr = pc.down_bases.v[expert] +
+                uint64_t(row) * pc.down_row_bytes + uint64_t(block) * 18u;
+            const block_iq4_nl wb = RefIQ4NL(addr).blocks[0];
+            const block_q8_0 xb = pc.mid_q8.blocks[mid_block + block];
+            const uint byte = lane & 15u;
+            const uint packed = uint(wb.qs[byte]);
+            const uint q = lane < 16u ? packed & 15u : packed >> 4u;
+            const float term = f16_bits(wb.d) * float(kvalues_iq4nl[q]) *
+                               f16_bits(xb.d) * float(xb.qs[lane]);
+            const float block_total = subgroupAdd(term);
+            if (lane == 0u) row_sum += block_total;
+        }
+        if (lane == 0u) {
+            pc.down_slots.v[entry_i * pc.out_dim + row] = row_sum;
+            pc.partials.v[(token * pc.n_slots + slot) * pc.out_dim + row] =
+                row_sum;
+        }
+    } else {
+        const uint row = gl_WorkGroupID.x * 32u + lane;
+        const uint token = gl_WorkGroupID.y;
+        if (row >= pc.out_dim || token >= pc.n_tokens) return;
+        float acc = 0.0f;
+        for (uint slot = 0u; slot < pc.n_slots; slot++) {
+            const uint flat_id = token * pc.n_slots + slot;
+            const uint entry_i = pc.entry_of.v[flat_id];
+            if (entry_i != 0xFFFFFFFFu)
+                acc += pc.weights.v[flat_id] *
+                       pc.down_slots.v[entry_i * pc.out_dim + row];
+        }
+        pc.dst.v[token * pc.out_dim + row] = acc;
+    }
+}

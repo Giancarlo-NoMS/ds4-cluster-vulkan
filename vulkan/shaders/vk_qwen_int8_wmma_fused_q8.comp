@@ -1,0 +1,143 @@
+// Experimental Q8_0-native INT8-WMMA path.
+//
+// The activation remains in the canonical Q8_0 block layout produced by
+// vk_qwen_q8_0_quantize.  Only the 16x16 A tile is staged into LDS because
+// cooperative-matrix loads cannot skip the 34-byte Q8_0 block stride.  The
+// weight is a persistent signed-int8 [K][N] repack; its block scales remain
+// FP16.  Each Q8_0 K=32 block is evaluated as two K=16 INT8 WMMA products,
+// then scaled and accumulated in FP32 while the INT32 partial is still in
+// LDS.  No FP16 materialization and no global partial tensor are involved.
+
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_NV_explicit_typecast : require
+
+struct block_q8_0 {
+    uint16_t d;
+    int8_t qs[32];
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ8_0 {
+    block_q8_0 blocks[];
+};
+layout(buffer_reference, std430) readonly buffer RefI8 {
+    int8_t data[];
+};
+layout(buffer_reference, std430) readonly buffer RefU16 {
+    uint16_t data[];
+};
+layout(buffer_reference, std430) writeonly buffer RefF32 {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefQ8_0 a;       // canonical Q8_0 [M x (K/32)] activation blocks
+    RefI8 b;         // signed int8 [Kp x Np], transposed persistent repack
+    RefU16 b_scale;  // fp16 [N x (K/32)] weight block scales
+    RefF32 dst;      // fp32 [M x N]
+    uint m;
+    uint n;
+    uint k;
+    uint mp;
+    uint np;
+    uint kp;
+    uint blocks;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> cm_a;
+coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> cm_b;
+coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cm_c;
+
+// One 16x16 signed-int8 activation tile and one 16x16 int32 partial tile.
+// The two arrays are deliberately separate so the cooperative load/store
+// layouts stay explicit and the partial never touches global memory.
+shared int8_t a_tile[256];
+shared int block_dot[256];
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint tile_col = gl_WorkGroupID.x;
+    const uint tile_row = gl_WorkGroupID.y;
+    const uint row0 = tile_row * 16u;
+    const uint col0 = tile_col * 16u;
+    if (row0 >= pc.m || col0 >= pc.n) return;
+
+    float acc[8];
+    for (uint j = 0u; j < 8u; j++) acc[j] = 0.0f;
+
+    for (uint block = 0u; block < pc.blocks; block++) {
+        const uint k0 = block * 32u;
+        cm_c = coopmat<int, gl_ScopeSubgroup, 16, 16,
+                       gl_MatrixUseAccumulator>(0);
+
+        // Load the first K=16 half from the 34-byte Q8_0 blocks into LDS.
+        // Eight elements per lane cover the complete 16x16 tile.
+        for (uint j = 0u; j < 8u; j++) {
+            const uint e = lane * 8u + j;
+            const uint r = e / 16u;
+            const uint c = e & 15u;
+            const block_q8_0 ab = pc.a.blocks[
+                (row0 + r) * pc.blocks + block];
+            a_tile[e] = ab.qs[c];
+        }
+        memoryBarrierShared();
+        barrier();
+        coopMatLoad(cm_a, a_tile, 0u, 16u,
+                    gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(cm_b, pc.b.data, k0 * pc.np + col0, pc.np,
+                    gl_CooperativeMatrixLayoutRowMajor);
+        cm_c = coopMatMulAdd(cm_a, cm_b, cm_c);
+
+        // Reuse the LDS tile for the second half of the same Q8_0 block.
+        for (uint j = 0u; j < 8u; j++) {
+            const uint e = lane * 8u + j;
+            const uint r = e / 16u;
+            const uint c = e & 15u;
+            const block_q8_0 ab = pc.a.blocks[
+                (row0 + r) * pc.blocks + block];
+            a_tile[e] = ab.qs[16u + c];
+        }
+        memoryBarrierShared();
+        barrier();
+        coopMatLoad(cm_a, a_tile, 0u, 16u,
+                    gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(cm_b, pc.b.data, (k0 + 16u) * pc.np + col0,
+                    pc.np, gl_CooperativeMatrixLayoutRowMajor);
+        cm_c = coopMatMulAdd(cm_a, cm_b, cm_c);
+
+        // Store and consume the exact INT32 block dot before moving on.
+        coopMatStore(cm_c, block_dot, 0u, 16u,
+                     gl_CooperativeMatrixLayoutRowMajor);
+        memoryBarrierShared();
+        barrier();
+        for (uint j = 0u; j < 8u; j++) {
+            const uint e = lane * 8u + j;
+            const uint r = e / 16u;
+            const uint c = e & 15u;
+            const block_q8_0 ab = pc.a.blocks[
+                (row0 + r) * pc.blocks + block];
+            const float as = unpackFloat2x16(uint(ab.d)).x;
+            const float bs = unpackFloat2x16(uint(
+                pc.b_scale.data[(col0 + c) * pc.blocks + block])).x;
+            acc[j] += float(block_dot[e]) * as * bs;
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+
+    for (uint j = 0u; j < 8u; j++) {
+        const uint e = lane * 8u + j;
+        const uint r = e / 16u;
+        const uint c = e & 15u;
+        pc.dst.data[(row0 + r) * pc.n + col0 + c] = acc[j];
+    }
+}

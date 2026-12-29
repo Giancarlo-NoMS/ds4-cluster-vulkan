@@ -1,0 +1,289 @@
+// IQ4_NL selected down matvec — PIPE2-B transaction-width experiment.
+//
+// This is the transaction/coalescing follow-up to PIPE2-A PINGPONG.  It keeps
+// the same Wave32, rows4/Q8_0/int-dot mapping, double-buffered LDS staging,
+// address calculation, reduction, and arithmetic path.  Only the 16-byte
+// IQ4_NL qs payload is issued with aligned descriptor vector loads when the
+// 18-byte block layout permits it:
+//   * uvec4 (dwordx4) at 16-byte alignment;
+//   * uvec2 (dwordx2) at 8-byte alignment;
+//   * uint (dword) at 4-byte alignment;
+//   * the original two-byte-per-lane fallback otherwise.
+// The scalar f16 d load is intentionally unchanged.  Loads never cross an
+// IQ4 block boundary, so the alignment probe cannot over-read a BDA span.
+//
+// Selection: DS4_QWEN_EXPERIMENTAL_IQ4_PIPE2_B=1 (default OFF).
+// PIPE2-B is intentionally separate from PIPE2_SIMPLE and PIPE2_PINGPONG.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+struct block_iq4_nl { uint16_t d; uint8_t qs[16]; };
+struct block_q8_0 { uint16_t d; int8_t qs[32]; };
+
+layout(buffer_reference, std430) readonly buffer RefIQ4NL { block_iq4_nl blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefQ8_0 { block_q8_0 blocks[]; };
+layout(buffer_reference, std430) readonly buffer RefU8 { uint8_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefU16 { uint16_t v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32V2 { uvec2 v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32V4 { uvec4 v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32Selected { uint v[]; };
+layout(buffer_reference, std430) readonly buffer RefU64 { uint64_t v[]; };
+layout(buffer_reference, std430) buffer RefF32Out { float data[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefIQ4NL w;
+    RefQ8_0 x;
+    RefU32Selected selected;
+    RefF32Out dst;
+    uint64_t expert_stride_blocks;
+    uint in_dim;
+    uint out_dim;
+    uint n_slots;
+    uint n_tokens;
+    uint n_total_experts;
+    RefU64 expert_bases;
+    uint use_expert_bases;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+const int kvalues_iq4nl[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113);
+
+// Two slots are kept exactly as in PIPE2-A PINGPONG.  The wide path only
+// changes how the qs bytes reach the same byte-addressed staging array.
+shared int sx_q[2][32];
+shared uint sx_d[2];
+shared uint s_expert;
+shared uint sw_qs[2][4][16];
+shared uint sw_d[2][4];
+
+float f16_bits(uint16_t bits) { return unpackFloat2x16(uint(bits)).x; }
+
+// Return the widest naturally aligned load which covers the complete qs
+// payload without leaving the 18-byte IQ4 block.  Modes are ordered from
+// narrow to wide so the value is also convenient for the materializer.
+uint qs_load_mode(uint64_t qs_addr) {
+    const uint align = uint(qs_addr & 15ul);
+    if (align == 0u) return 3u;       // uvec4 / dwordx4
+    if ((align & 7u) == 0u) return 2u; // uvec2 / dwordx2
+    if ((align & 3u) == 0u) return 1u; // uint / dword
+    return 0u;                         // original two u8 loads
+}
+
+void store_qword(uint slot, uint cluster, uint byte_base, uint qword) {
+    sw_qs[slot][cluster][byte_base + 0u] = qword & 255u;
+    sw_qs[slot][cluster][byte_base + 1u] = (qword >> 8u) & 255u;
+    sw_qs[slot][cluster][byte_base + 2u] = (qword >> 16u) & 255u;
+    sw_qs[slot][cluster][byte_base + 3u] = (qword >> 24u) & 255u;
+}
+
+// Keep the existing byte-addressed LDS representation so PIPE2-B changes
+// transaction shape without changing the consumer's unpack/reduction path.
+void store_qs(uint slot, uint cluster, uint sublane, uint mode,
+              uint q0, uint q1, uint q2, uint q3) {
+    if (mode == 3u) {
+        if (sublane == 0u) {
+            store_qword(slot, cluster, 0u, q0);
+            store_qword(slot, cluster, 4u, q1);
+            store_qword(slot, cluster, 8u, q2);
+            store_qword(slot, cluster, 12u, q3);
+        }
+    } else if (mode == 2u) {
+        if (sublane < 2u) {
+            store_qword(slot, cluster, sublane * 8u, q0);
+            store_qword(slot, cluster, sublane * 8u + 4u, q1);
+        }
+    } else if (mode == 1u) {
+        if (sublane < 4u)
+            store_qword(slot, cluster, sublane * 4u, q0);
+    } else {
+        sw_qs[slot][cluster][sublane * 2u + 0u] = q0 & 255u;
+        sw_qs[slot][cluster][sublane * 2u + 1u] = q1 & 255u;
+    }
+}
+
+// Load the local piece of a 16-byte qs payload.  The output layout is:
+//   mode 3: sublane 0 receives four packed dwords;
+//   mode 2: sublanes 0..1 receive two packed dwords each;
+//   mode 1: sublanes 0..3 receive one packed dword each;
+//   mode 0: every sublane receives its original two bytes.
+void load_qs(uint64_t qs_addr, uint mode, uint sublane,
+             out uint q0, out uint q1, out uint q2, out uint q3) {
+    q0 = 0u;
+    q1 = 0u;
+    q2 = 0u;
+    q3 = 0u;
+    if (mode == 3u) {
+        if (sublane == 0u) {
+            const uvec4 q = RefU32V4(qs_addr).v[0];
+            q0 = q.x;
+            q1 = q.y;
+            q2 = q.z;
+            q3 = q.w;
+        }
+    } else if (mode == 2u) {
+        if (sublane < 2u) {
+            const uvec2 q = RefU32V2(qs_addr +
+                                     uint64_t(sublane) * 8ul).v[0];
+            q0 = q.x;
+            q1 = q.y;
+        }
+    } else if (mode == 1u) {
+        if (sublane < 4u)
+            q0 = RefU32(qs_addr + uint64_t(sublane) * 4ul).v[0];
+    } else {
+        RefU8 q = RefU8(qs_addr);
+        const uint byte_base = sublane * 2u;
+        q0 = uint(q.v[byte_base + 0u]);
+        q1 = uint(q.v[byte_base + 1u]);
+    }
+}
+
+uint64_t weight_block_addr(uint expert, uint row, uint block,
+                           uint blocks_per_row, bool use_bases) {
+    const uint row_block = row * blocks_per_row + block;
+    if (use_bases)
+        return pc.expert_bases.v[expert] + uint64_t(row_block) * 18ul;
+    const uint block_index = expert * uint(pc.expert_stride_blocks) + row_block;
+    return uint64_t(pc.w) + uint64_t(block_index) * 18ul;
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint cluster = lane >> 3u;
+    const uint sublane = lane & 7u;
+    const uint row = gl_WorkGroupID.x * 4u + cluster;
+    const uint flat_id = gl_WorkGroupID.y;
+    const bool row_valid = row < pc.out_dim &&
+                           flat_id < pc.n_tokens * pc.n_slots;
+    const uint blocks_per_row = pc.in_dim / 32u;
+    const uint x_block = flat_id * blocks_per_row;
+
+    if (lane == 0u)
+        s_expert = pc.selected.v[flat_id];
+    barrier();
+    const uint expert = s_expert;
+    const bool expert_valid = expert < pc.n_total_experts;
+    const bool use_bases = pc.use_expert_bases != 0u;
+    float row_sum = 0.0f;
+
+    // Prime LDS slot 0.  This is the only weight path that must materialize
+    // before the first consume; all subsequent qs loads stay in temporaries
+    // across the current block's LDS/dot/reduction work.
+    uint first_xq = 0u;
+    uint first_xd = 0u;
+    uint first_wq0 = 0u;
+    uint first_wq1 = 0u;
+    uint first_wq2 = 0u;
+    uint first_wq3 = 0u;
+    uint first_wd = 0u;
+    uint first_wmode = 0u;
+    if (blocks_per_row != 0u) {
+        const uint xb = x_block;
+        first_xq = uint(pc.x.blocks[xb].qs[lane]);
+        if (lane == 0u)
+            first_xd = uint(pc.x.blocks[xb].d);
+        if (row_valid && expert_valid) {
+            const uint64_t waddr = weight_block_addr(
+                expert, row, 0u, blocks_per_row, use_bases);
+            first_wd = uint(RefU16(waddr).v[0]);
+            first_wmode = qs_load_mode(waddr + 2ul);
+            load_qs(waddr + 2ul, first_wmode, sublane,
+                    first_wq0, first_wq1, first_wq2, first_wq3);
+        }
+    }
+    if (lane == 0u)
+        sx_d[0] = first_xd;
+    sx_q[0][lane] = int(first_xq);
+    if (row_valid && expert_valid) {
+        if (sublane == 0u)
+            sw_d[0][cluster] = first_wd;
+        store_qs(0u, cluster, sublane, first_wmode,
+                 first_wq0, first_wq1, first_wq2, first_wq3);
+    }
+    barrier();
+
+    for (uint block = 0u; block < blocks_per_row; block++) {
+        const uint cur = block & 1u;
+        const uint next = cur ^ 1u;
+        const bool have_next = block + 1u < blocks_per_row;
+
+        // Prefetch the next activation and weight block.  PIPE2-B changes
+        // only the qs transaction width; d remains a scalar u16 load.
+        uint next_xq = 0u;
+        uint next_xd = 0u;
+        uint next_wq0 = 0u;
+        uint next_wq1 = 0u;
+        uint next_wq2 = 0u;
+        uint next_wq3 = 0u;
+        uint next_wd = 0u;
+        uint next_wmode = 0u;
+        if (have_next) {
+            const uint next_block = block + 1u;
+            const uint xb_next = x_block + next_block;
+            next_xq = uint(pc.x.blocks[xb_next].qs[lane]);
+            if (lane == 0u)
+                next_xd = uint(pc.x.blocks[xb_next].d);
+            if (row_valid && expert_valid) {
+                const uint64_t waddr = weight_block_addr(
+                    expert, row, next_block, blocks_per_row, use_bases);
+                next_wd = uint(RefU16(waddr).v[0]);
+                next_wmode = qs_load_mode(waddr + 2ul);
+                load_qs(waddr + 2ul, next_wmode, sublane,
+                        next_wq0, next_wq1, next_wq2, next_wq3);
+            }
+        }
+
+        // Consume the already-staged current block.  This is the PIPE2-A
+        // PINGPONG arithmetic path unchanged.
+        if (row_valid && expert_valid) {
+            uint qpack = 0u;
+            uint xbits = 0u;
+            for (uint k = 0u; k < 4u; k++) {
+                const uint value = sublane * 4u + k;
+                const uint qbyte = value & 15u;
+                const uint qpacked = sw_qs[cur][cluster][qbyte];
+                const uint qindex = value < 16u ? qpacked & 15u :
+                                                   qpacked >> 4u;
+                const int q = kvalues_iq4nl[qindex];
+                qpack |= (uint(q) & 255u) << (8u * k);
+                xbits |= (uint(sx_q[cur][value]) & 255u) << (8u * k);
+            }
+            const int packed = dotPacked4x8EXT(int(qpack), int(xbits));
+            const int block_sum = subgroupClusteredAdd(packed, 8u);
+            if (sublane == 0u)
+                row_sum += f16_bits(uint16_t(sw_d[cur][cluster])) *
+                           f16_bits(uint16_t(sx_d[cur])) * float(block_sum);
+        }
+
+        // Materialize the prefetched block after current consumption.  The
+        // following barrier protects the next iteration's LDS reads.
+        if (have_next) {
+            if (lane == 0u)
+                sx_d[next] = next_xd;
+            sx_q[next][lane] = int(next_xq);
+            if (row_valid && expert_valid) {
+                if (sublane == 0u)
+                    sw_d[next][cluster] = next_wd;
+                store_qs(next, cluster, sublane, next_wmode,
+                         next_wq0, next_wq1, next_wq2, next_wq3);
+            }
+        }
+        barrier();
+    }
+
+    if (row_valid && expert_valid && sublane == 0u)
+        pc.dst.data[flat_id * pc.out_dim + row] = row_sum;
+}

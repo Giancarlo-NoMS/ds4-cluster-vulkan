@@ -1,0 +1,144 @@
+// vk_matvec_q8_0_groups.comp — Q8_0 weight-dequant matvec over the
+// GROUP-BLOCKED attention-output low-rank layout (out_a), fused into a
+// single dispatch (the per-group loop of the Metal host code was 8
+// dispatches/layer, each paying a full memory barrier).
+//
+// Mirrors Metal kernel_dsv4_attn_out_low_q8_0_f32 semantics exactly:
+//   low[tok][g*rank + row] = sum_b f16(d_b) * sum_i qs[i] * heads[tok][g*group_dim + b*32 + i]
+// where group g's weight rows live in [g*group_bytes, (g+1)*group_bytes)
+// of out_a (group-blocked), each row with in_dim = group_dim.
+//
+// Geometry: one wave (32 lanes) per (row, token, group): grid
+// (rank, n_tokens, n_groups). Same lane mapping and reduction order as
+// vk_matvec_q8_0.comp (lane/4 = block group, lane%4 = 4-value slice),
+// so results are bit-identical to the per-group loop it replaces.
+// x is loaded as vec4 (128-bit, 16 B aligned by construction: group_dim
+// and rank are multiples of 32); qs is int8 (scalar loads).
+//
+// vk_matvec_q8_0_groups_tiled.comp is the OT-5.3 token-tiled variant:
+// grid (rank/2, ceil(n_tok/32), n_groups), one wave per (2 rows,
+// 32-token tile) of a group — the lane keeps both rows' 8 qs + d in
+// registers and reuses them for 32 tokens (weight DRAM traffic /32);
+// the x vec4s are loaded once per block and shared by the two rows.
+// Bit-exact: same per-lane block order, same subgroupAdd tree.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+struct block_q8_0 {
+    uint16_t d;      // f16 scale bits (2 bytes)
+    int8_t   qs[32]; // 32 int8 weights
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ8Blocks {
+    block_q8_0 blocks[];
+};
+
+layout(buffer_reference, std430) readonly buffer RefF32v4 {
+    vec4 data[];
+};
+
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefQ8Blocks w;        // out_a base (group 0), 8 bytes
+    RefF32v4    x;        // heads base, 8 bytes
+    RefF32Out   dst;      // low base, 8 bytes
+    uint ne00;            // group_dim (multiple of 32)
+    uint ne01;            // rank (rows per group, multiple of 32)
+    uint n_tok;           // token count
+    uint n_groups;        // 8 for DS4F
+    uint w_group_blocks;  // blocks per group in out_a (rank * ne00/32)
+    uint x_group_floats;  // group_dim (x token stride = n_groups * group_dim)
+    uint dst_group_floats; // rank (dst token stride = n_groups * rank)
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint ix = lane / 4u;   // 0..7 block groups
+    const uint il = lane % 4u;   // 0..3 lanes within a group
+    const uint row0 = gl_WorkGroupID.x * 2u;
+    const uint row1 = row0 + 1u;
+    const uint tile = gl_WorkGroupID.y;
+    const uint group = gl_WorkGroupID.z;
+    const uint t0 = tile * 32u;
+
+    if (row0 >= pc.ne01 || group >= pc.n_groups) return;
+    const bool has_row1 = row1 < pc.ne01;
+
+    const uint nb = pc.ne00 / 32u;                 // blocks per row
+    const uint n_tok = min(pc.n_tok - t0, 32u);
+    const uint wrow0 = group * pc.w_group_blocks + row0 * nb;
+    const uint wrow1 = wrow0 + nb;
+
+    float acc[64];
+    for (uint t = 0u; t < 64u; t++) acc[t] = 0.0f;
+
+    for (uint ib = ix; ib < nb; ib += 8u) {
+        const int8_t r0q0 = pc.w.blocks[wrow0 + ib].qs[il * 8u + 0u];
+        const int8_t r0q1 = pc.w.blocks[wrow0 + ib].qs[il * 8u + 1u];
+        const int8_t r0q2 = pc.w.blocks[wrow0 + ib].qs[il * 8u + 2u];
+        const int8_t r0q3 = pc.w.blocks[wrow0 + ib].qs[il * 8u + 3u];
+        const int8_t r0q4 = pc.w.blocks[wrow0 + ib].qs[il * 8u + 4u];
+        const int8_t r0q5 = pc.w.blocks[wrow0 + ib].qs[il * 8u + 5u];
+        const int8_t r0q6 = pc.w.blocks[wrow0 + ib].qs[il * 8u + 6u];
+        const int8_t r0q7 = pc.w.blocks[wrow0 + ib].qs[il * 8u + 7u];
+        const float d0 = unpackFloat2x16(
+            uint(pc.w.blocks[wrow0 + ib].d)).x;
+        int r1q0 = 0, r1q1 = 0, r1q2 = 0, r1q3 = 0;
+        int r1q4 = 0, r1q5 = 0, r1q6 = 0, r1q7 = 0;
+        float d1 = 0.0f;
+        if (has_row1) {
+            r1q0 = pc.w.blocks[wrow1 + ib].qs[il * 8u + 0u];
+            r1q1 = pc.w.blocks[wrow1 + ib].qs[il * 8u + 1u];
+            r1q2 = pc.w.blocks[wrow1 + ib].qs[il * 8u + 2u];
+            r1q3 = pc.w.blocks[wrow1 + ib].qs[il * 8u + 3u];
+            r1q4 = pc.w.blocks[wrow1 + ib].qs[il * 8u + 4u];
+            r1q5 = pc.w.blocks[wrow1 + ib].qs[il * 8u + 5u];
+            r1q6 = pc.w.blocks[wrow1 + ib].qs[il * 8u + 6u];
+            r1q7 = pc.w.blocks[wrow1 + ib].qs[il * 8u + 7u];
+            d1 = unpackFloat2x16(uint(pc.w.blocks[wrow1 + ib].d)).x;
+        }
+
+        for (uint t = 0u; t < n_tok; t++) {
+            const uint e0 = (t0 + t) * pc.n_groups * pc.ne00 +
+                            group * pc.ne00 + ib * 32u + il * 8u;
+            const vec4 yl0 = pc.x.data[e0 / 4u];         // 128-bit loads
+            const vec4 yl1 = pc.x.data[e0 / 4u + 1u];
+            const float sumq0 = float(r0q0) * yl0.x + float(r0q1) * yl0.y +
+                                float(r0q2) * yl0.z + float(r0q3) * yl0.w +
+                                float(r0q4) * yl1.x + float(r0q5) * yl1.y +
+                                float(r0q6) * yl1.z + float(r0q7) * yl1.w;
+            acc[t] += sumq0 * d0;
+            if (has_row1) {
+                const float sumq1 = float(r1q0) * yl0.x + float(r1q1) * yl0.y +
+                                    float(r1q2) * yl0.z + float(r1q3) * yl0.w +
+                                    float(r1q4) * yl1.x + float(r1q5) * yl1.y +
+                                    float(r1q6) * yl1.z + float(r1q7) * yl1.w;
+                acc[32u + t] += sumq1 * d1;
+            }
+        }
+    }
+
+    const uint dst_base = group * pc.dst_group_floats;
+    for (uint t = 0u; t < n_tok; t++) {
+        const float s0 = subgroupAdd(acc[t]);
+        if (lane == 0u)
+            pc.dst.data[(t0 + t) * pc.n_groups * pc.dst_group_floats +
+                        dst_base + row0] = s0;
+        if (has_row1) {
+            const float s1 = subgroupAdd(acc[32u + t]);
+            if (lane == 0u)
+                pc.dst.data[(t0 + t) * pc.n_groups * pc.dst_group_floats +
+                            dst_base + row1] = s1;
+        }
+    }
+}

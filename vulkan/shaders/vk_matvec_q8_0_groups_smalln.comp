@@ -1,0 +1,139 @@
+// vk_matvec_q8_0_groups_smalln.comp — group-blocked Q8_0 GEMM for
+// DSpark verifier batches (N=2..8).
+//
+// The baseline groups kernel launches one wave per (row, token, group), so it
+// streams the same out_a weight row once for every verifier token. This tile
+// keeps 2 rows x 8 tokens in registers: each weight block is loaded once and
+// reused across the tiny token batch, while the activation vec4s are shared
+// by the two output rows.
+//
+// Bit-exact with vk_matvec_q8_0_groups.comp: every (row, token) accumulator
+// visits the same ib sequence in the same lane and uses the same subgroupAdd
+// reduction tree.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+struct block_q8_0 {
+    uint16_t d;
+    int8_t   qs[32];
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ8Blocks {
+    block_q8_0 blocks[];
+};
+
+layout(buffer_reference, std430) readonly buffer RefF32v4 {
+    vec4 data[];
+};
+
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefQ8Blocks w;
+    RefF32v4    x;
+    RefF32Out   dst;
+    uint ne00;
+    uint ne01;
+    uint n_tok;
+    uint n_groups;
+    uint w_group_blocks;
+    uint x_group_floats;
+    uint dst_group_floats;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint ix = lane / 4u;
+    const uint il = lane % 4u;
+    const uint row0 = gl_WorkGroupID.x * 2u;
+    const uint row1 = row0 + 1u;
+    const uint t0 = gl_WorkGroupID.y * 8u;
+    const uint group = gl_WorkGroupID.z;
+
+    if (row0 >= pc.ne01 || t0 >= pc.n_tok || group >= pc.n_groups) return;
+    const bool has_row1 = row1 < pc.ne01;
+    const uint nb = pc.ne00 / 32u;
+    const uint tile_tokens = min(pc.n_tok - t0, 8u);
+    const uint wrow0 = group * pc.w_group_blocks + row0 * nb;
+    const uint wrow1 = wrow0 + nb;
+
+    float acc[16];
+    for (uint t = 0u; t < 16u; t++) acc[t] = 0.0f;
+
+    for (uint ib = ix; ib < nb; ib += 8u) {
+        const uint b0 = wrow0 + ib;
+        const uint b1 = wrow1 + ib;
+        const int r0q0 = int(pc.w.blocks[b0].qs[il * 8u + 0u]);
+        const int r0q1 = int(pc.w.blocks[b0].qs[il * 8u + 1u]);
+        const int r0q2 = int(pc.w.blocks[b0].qs[il * 8u + 2u]);
+        const int r0q3 = int(pc.w.blocks[b0].qs[il * 8u + 3u]);
+        const int r0q4 = int(pc.w.blocks[b0].qs[il * 8u + 4u]);
+        const int r0q5 = int(pc.w.blocks[b0].qs[il * 8u + 5u]);
+        const int r0q6 = int(pc.w.blocks[b0].qs[il * 8u + 6u]);
+        const int r0q7 = int(pc.w.blocks[b0].qs[il * 8u + 7u]);
+        const float d0 = unpackFloat2x16(uint(pc.w.blocks[b0].d)).x;
+
+        int r1q0 = 0, r1q1 = 0, r1q2 = 0, r1q3 = 0;
+        int r1q4 = 0, r1q5 = 0, r1q6 = 0, r1q7 = 0;
+        float d1 = 0.0f;
+        if (has_row1) {
+            r1q0 = int(pc.w.blocks[b1].qs[il * 8u + 0u]);
+            r1q1 = int(pc.w.blocks[b1].qs[il * 8u + 1u]);
+            r1q2 = int(pc.w.blocks[b1].qs[il * 8u + 2u]);
+            r1q3 = int(pc.w.blocks[b1].qs[il * 8u + 3u]);
+            r1q4 = int(pc.w.blocks[b1].qs[il * 8u + 4u]);
+            r1q5 = int(pc.w.blocks[b1].qs[il * 8u + 5u]);
+            r1q6 = int(pc.w.blocks[b1].qs[il * 8u + 6u]);
+            r1q7 = int(pc.w.blocks[b1].qs[il * 8u + 7u]);
+            d1 = unpackFloat2x16(uint(pc.w.blocks[b1].d)).x;
+        }
+
+        const uint e0b = group * pc.ne00 + ib * 32u + il * 8u;
+        for (uint t = 0u; t < tile_tokens; t++) {
+            const uint e0 = (t0 + t) * pc.n_groups * pc.ne00 + e0b;
+            const vec4 yl0 = pc.x.data[e0 / 4u];
+            const vec4 yl1 = pc.x.data[e0 / 4u + 1u];
+            const float sumq0 = float(r0q0) * yl0.x +
+                                float(r0q1) * yl0.y +
+                                float(r0q2) * yl0.z +
+                                float(r0q3) * yl0.w +
+                                float(r0q4) * yl1.x +
+                                float(r0q5) * yl1.y +
+                                float(r0q6) * yl1.z +
+                                float(r0q7) * yl1.w;
+            acc[t] += sumq0 * d0;
+            if (has_row1) {
+                const float sumq1 = float(r1q0) * yl0.x +
+                                    float(r1q1) * yl0.y +
+                                    float(r1q2) * yl0.z +
+                                    float(r1q3) * yl0.w +
+                                    float(r1q4) * yl1.x +
+                                    float(r1q5) * yl1.y +
+                                    float(r1q6) * yl1.z +
+                                    float(r1q7) * yl1.w;
+                acc[8u + t] += sumq1 * d1;
+            }
+        }
+    }
+
+    const uint dst_group = group * pc.dst_group_floats;
+    for (uint t = 0u; t < tile_tokens; t++) {
+        const uint dst_row = (t0 + t) * pc.n_groups *
+                             pc.dst_group_floats + dst_group;
+        const float s0 = subgroupAdd(acc[t]);
+        if (lane == 0u) pc.dst.data[dst_row + row0] = s0;
+        if (has_row1) {
+            const float s1 = subgroupAdd(acc[8u + t]);
+            if (lane == 0u) pc.dst.data[dst_row + row1] = s1;
+        }
+    }
+}

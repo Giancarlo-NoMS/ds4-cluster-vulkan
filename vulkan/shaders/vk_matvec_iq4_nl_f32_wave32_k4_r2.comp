@@ -1,0 +1,82 @@
+// EXPERIMENTAL / QUARANTINED: native GGUF IQ4_NL, Wave32 K4, two rows/WG.
+// This is the geometry probe only; it is not the production selected_rows4
+// path.  Two Wave32 subgroups share a workgroup, with one output row per wave.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "vk_matvec_iq4_nl_f32_wave32_common.glsl"
+
+layout(local_size_x = 32, local_size_y = 2, local_size_z = 1) in;
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint block_lane = lane >> 3u;
+    const uint flat_id = gl_WorkGroupID.y;
+    if (flat_id >= pc.n_tokens * pc.n_slots) return;
+
+    const uint row = gl_WorkGroupID.x * 2u + gl_SubgroupID;
+    const bool row_valid = row < pc.out_dim;
+    const uint expert = pc.selected.v[flat_id];
+    if (expert >= pc.n_total_experts) return;
+
+    const uint blocks = pc.in_dim / 32u;
+    const uint act_base = flat_id * pc.in_dim;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float acc3 = 0.0f;
+
+    if (row_valid) {
+        for (uint base = 0u; base + 16u <= blocks; base += 16u) {
+            uint block = base + block_lane;
+            iq4_accum_block(
+                iq4_block_addr(expert, row, block, blocks),
+                act_base + block * 32u + (lane & 7u) * 4u, acc0);
+
+            block = base + 4u + block_lane;
+            iq4_accum_block(
+                iq4_block_addr(expert, row, block, blocks),
+                act_base + block * 32u + (lane & 7u) * 4u, acc1);
+
+            block = base + 8u + block_lane;
+            iq4_accum_block(
+                iq4_block_addr(expert, row, block, blocks),
+                act_base + block * 32u + (lane & 7u) * 4u, acc2);
+
+            block = base + 12u + block_lane;
+            iq4_accum_block(
+                iq4_block_addr(expert, row, block, blocks),
+                act_base + block * 32u + (lane & 7u) * 4u, acc3);
+        }
+
+        const uint tail_base = (blocks / 16u) * 16u;
+        for (uint group = tail_base; group < blocks; group += 4u) {
+            const uint block = group + block_lane;
+            if (block < blocks) {
+                const uint x_base = act_base + block * 32u +
+                                    (lane & 7u) * 4u;
+                const uint64_t waddr = iq4_block_addr(
+                    expert, row, block, blocks);
+                const uint chain = ((group - tail_base) / 4u) & 3u;
+                if (chain == 0u)
+                    iq4_accum_block(waddr, x_base, acc0);
+                else if (chain == 1u)
+                    iq4_accum_block(waddr, x_base, acc1);
+                else if (chain == 2u)
+                    iq4_accum_block(waddr, x_base, acc2);
+                else
+                    iq4_accum_block(waddr, x_base, acc3);
+            }
+        }
+    }
+
+    const float sum = subgroupAdd((acc0 + acc1) + (acc2 + acc3));
+    if (row_valid && lane == 0u)
+        pc.dst.data[flat_id * pc.out_dim + row] = sum;
+}

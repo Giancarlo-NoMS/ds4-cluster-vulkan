@@ -1,0 +1,78 @@
+// vk_mb_attn_gemm.comp — microbench (medição, sem uso em produção):
+// as duas metades GEMM da atenção prefill num kernel coopmat f16, para
+// medir o teto de throughput no shape real (n_q*heads x chaves x hd).
+//
+//   mode 0 (QK^T): C[q][c] = sum_d Q[q][d] * K[c][d]
+//       A = Q [M=n_q*nh][K=hd] row-major
+//       B = K [N=nkey][K=hd] lida ColumnMajor (ld=hd) -> B[k][n] = K[n][k]
+//       C = S [M][N] f32 row-major
+//   mode 1 (PV):   C[q][d] = sum_c P[q][c] * V[c][d]
+//       A = P [M=n_q*nh][K=nkey] row-major
+//       B = V [K=nkey][N=hd] row-major (ld=hd)
+//       C = O [M][N] f32 row-major
+//
+// Grid: (ceil(N/16), ceil(M/64)); um wave por workgroup.  A linha de B é
+// carregada 1x por 64 linhas de A (o operando pequeno é K/V, o grande Q/P).
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(buffer_reference, std430) readonly buffer RefF16 { float16_t v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    uint64_t a;      // f16 [M][in_dim] row-major
+    uint64_t b;      // f16 (mode 0: [N][in_dim]; mode 1: [in_dim][N])
+    uint64_t c;      // f32 [M][out_dim] row-major
+    uint in_dim;     // K (redução)
+    uint out_dim;    // N
+    uint n_tok;      // M
+    uint mode;       // 0 = QK^T, 1 = PV
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> cmA[4];
+coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> cmB;
+coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cmC[4];
+
+void main() {
+    const uint n0 = gl_WorkGroupID.x * 16u;   /* N: chaves (mode 0) ou hd */
+    const uint m0 = gl_WorkGroupID.y * 64u;   /* M: queries (n_q*nh) */
+    if (m0 >= pc.n_tok || n0 >= pc.out_dim) return;
+    RefF16 a = RefF16(pc.a);
+    RefF16 b = RefF16(pc.b);
+    RefF32W c = RefF32W(pc.c);
+    #pragma unroll
+    for (uint j = 0u; j < 4u; j++)
+        cmC[j] = coopmat<float, gl_ScopeSubgroup, 16, 16,
+                         gl_MatrixUseAccumulator>(0.0f);
+    for (uint k = 0u; k < pc.in_dim; k += 16u) {
+        /* ld de B: mode 0 = K [N][K] (linha = in_dim), mode 1 = V [K][N]
+         * (linha = out_dim).  Misturar os dois lê fora do buffer. */
+        const uint bld = (pc.mode == 0u) ? pc.in_dim : pc.out_dim;
+        if (pc.mode == 0u) {
+            /* B[k][n] = K[n][k]: mem[n*bld + k]. */
+            coopMatLoad(cmB, b.v, n0 * bld + k, bld,
+                        gl_CooperativeMatrixLayoutColumnMajor);
+        } else {
+            /* B[k][n] = V[k][n]: mem[k*bld + n]. */
+            coopMatLoad(cmB, b.v, k * bld + n0, bld,
+                        gl_CooperativeMatrixLayoutRowMajor);
+        }
+        #pragma unroll
+        for (uint j = 0u; j < 4u; j++) {
+            coopMatLoad(cmA[j], a.v, (m0 + j * 16u) * pc.in_dim + k,
+                        pc.in_dim, gl_CooperativeMatrixLayoutRowMajor);
+            cmC[j] = coopMatMulAdd(cmA[j], cmB, cmC[j]);
+        }
+    }
+    #pragma unroll
+    for (uint j = 0u; j < 4u; j++)
+        coopMatStore(cmC[j], c.v, n0 * pc.out_dim + m0 + j * 16u,
+                     pc.out_dim, gl_CooperativeMatrixLayoutColumnMajor);
+}

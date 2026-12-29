@@ -1,0 +1,45 @@
+// vk_moe_tile_build.comp — builds the expert-major tile descriptors for
+// vk_moe_pair_swiglu_ot3_tile.comp from the rowlist offsets.
+//
+// The rowlist gather has already grouped the owned (token,slot) pairs by
+// expert into entries[offsets[e] .. offsets[e+1]). This pass emits one
+// descriptor per tile of up to `tile_m` consecutive entries of the same
+// expert: tile_expert[t] = local expert, tile_entry0[t] = first entry.
+// The last tile of an expert may be partial (m < tile_m); the consumer
+// masks the unused entries. Serial on one thread (n_owned <= 256, the
+// tile count is at most n_pairs/tile_m + n_owned) — a single tiny
+// workgroup, no scan needed.
+//
+// 32 B push constants. MUST match tile_build_args_t in ds4_vulkan.c.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) buffer RefU32W { uint v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefU32 offsets;     /* u32 [n_owned + 1]; offsets[n_owned] = n_entries */
+    RefU32W tile_expert;/* u32 [n_tiles] local expert id */
+    RefU32W tile_entry0;/* u32 [n_tiles] first entry of the tile */
+    RefU32W tile_count; /* u32 [1] live tile count */
+    uint n_owned;
+    uint tile_m;
+} pc;
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    if (gl_GlobalInvocationID.x != 0u) return;
+    uint total = 0u;
+    for (uint e = 0u; e < pc.n_owned; e++) {
+        const uint c0 = pc.offsets.v[e];
+        const uint c1 = pc.offsets.v[e + 1u];
+        for (uint s = c0; s < c1; s += pc.tile_m) {
+            pc.tile_expert.v[total] = e;
+            pc.tile_entry0.v[total] = s;
+            total++;
+        }
+    }
+    pc.tile_count.v[0] = total;
+}

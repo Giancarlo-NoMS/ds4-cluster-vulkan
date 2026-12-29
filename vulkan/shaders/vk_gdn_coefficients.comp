@@ -1,0 +1,58 @@
+// vk_gdn_coefficients.comp — transform GDN alpha/beta logits on the device.
+//
+// The Qwen recurrence consumes one decay and beta value per value head:
+//   ssm_a = -exp(A_log) is already folded in the GGUF; therefore
+//   decay = exp(ssm_a * softplus(alpha + dt_bias))
+//   beta  = sigmoid(beta_logits)
+// The model vectors are F32 and are read directly from the registered GGUF
+// map, while logits and outputs are compact device-resident F32 buffers.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 {
+    float data[];
+};
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefF32 alpha;
+    RefF32 beta_logits;
+    RefF32 a_log;
+    RefF32 dt_bias;
+    RefF32Out decay;
+    RefF32Out beta;
+    uint n_tokens;
+    uint n_heads;
+} pc;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+float stable_softplus(float x) {
+    if (x > 20.0f) return x;
+    if (x < -20.0f) return exp(x);
+    return log(1.0f + exp(x));
+}
+
+float stable_sigmoid(float x) {
+    if (x >= 0.0f) return 1.0f / (1.0f + exp(-x));
+    float e = exp(x);
+    return e / (1.0f + e);
+}
+
+void main() {
+    const uint index = gl_GlobalInvocationID.x;
+    const uint count = pc.n_tokens * pc.n_heads;
+    if (index >= count || pc.n_heads == 0u) return;
+
+    const uint head = index % pc.n_heads;
+    const float alpha = pc.alpha.data[index];
+    const float beta_logit = pc.beta_logits.data[index];
+    const float gate = pc.a_log.data[head] *
+                       stable_softplus(alpha + pc.dt_bias.data[head]);
+    pc.decay.data[index] = exp(gate);
+    pc.beta.data[index] = stable_sigmoid(beta_logit);
+}

@@ -1,0 +1,33 @@
+// vk_repeat_hc.comp — replicate token rows into n_hc HC channels, mirror of
+// the Metal repeat_f32 encoding used by ds4_gpu_encode_repeat_hc_embedding:
+//   out[t][hc][d] = rows[t][d]   for hc in [0, n_hc)
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 rows;    // f32 [n_tokens][n_embd]
+    RefF32W dst;    // f32 [n_tokens][n_hc][n_embd]
+    uint n_embd;
+    uint n_hc;
+    uint n_tokens;
+    uint pad;
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    const uint n = pc.n_embd * pc.n_tokens;
+    if (gid >= n) return;
+    const uint d = gid % pc.n_embd;
+    const uint t = gid / pc.n_embd;
+    const float v = pc.rows.v[t * pc.n_embd + d];
+    const uint base = (t * pc.n_hc) * pc.n_embd + d;
+    for (uint hc = 0u; hc < pc.n_hc; hc++) {
+        pc.dst.v[base + hc * pc.n_embd] = v;
+    }
+}

@@ -1,0 +1,20 @@
+// Qwen4Exp HC narrow activation.
+// The CPU reference computes v = low[i] / n_hc and then silu(v).
+#version 460
+#extension GL_EXT_buffer_reference : require
+layout(buffer_reference, std430) readonly buffer RefF32 { float data[]; };
+layout(buffer_reference, std430) buffer RefF32W { float data[]; };
+layout(push_constant, std430) uniform PC {
+    RefF32 x;
+    RefF32W dst;
+    uint n;
+    float scale;
+} pc;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    const float v = pc.x.data[i] * pc.scale;
+    pc.dst.data[i] = v / (1.0f + exp(-v));
+}

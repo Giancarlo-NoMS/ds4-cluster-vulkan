@@ -1,0 +1,168 @@
+// Batch-specialized shared-expert Q5_K gate/up + SwiGLU.
+//
+// One workgroup owns one output row and M_TILE token rows.  The first
+// Wave32 decodes each Q5_K block once into LDS; the remaining subgroups reuse
+// those integer values for their token rows.  The arithmetic remains the
+// production F32-input Q5_K contract (one d/dmin pair per 256-value block,
+// subgroup FP32 accumulation, then the existing SwiGLU epilogue).
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+struct block_q5_k {
+    uint16_t d;
+    uint16_t dmin;
+    uint8_t scales[12];
+    uint8_t qh[32];
+    uint8_t qs[128];
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ5K {
+    block_q5_k blocks[];
+};
+layout(buffer_reference, std430) readonly buffer RefF32 {
+    vec4 data[];
+};
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefQ5K wg;
+    RefQ5K wu;
+    RefF32 x;
+    RefF32Out dst_gate;
+    RefF32Out dst_up;
+    RefF32Out dst_mid;
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    float clamp;
+    uint store_gate_up;
+    uint pad;
+} pc;
+
+// M_TILE is deliberately fixed to four Wave32 subgroups.  The model's
+// production prefill uses M=128, so this dispatch has no partial workgroup.
+const uint M_TILE = 4u;
+layout(local_size_x = 32, local_size_y = M_TILE, local_size_z = 1) in;
+
+shared uint q_gate[256];
+shared uint q_up[256];
+shared float d_gate[8];
+shared float min_gate[8];
+shared float d_up[8];
+shared float min_up[8];
+
+float f16_bits(uint16_t bits) {
+    return unpackFloat2x16(uint(bits)).x;
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint tile_tok = gl_LocalInvocationID.y;
+    const uint row = gl_WorkGroupID.x;
+    const uint tok = gl_WorkGroupID.y * M_TILE + tile_tok;
+    // The supported production shape is M=128 (and benchmark shapes that are
+    // exact multiples of M_TILE).  Avoid divergent returns before barriers.
+    if (row >= pc.out_dim || tok >= pc.n_tok) return;
+
+    const uint blocks_per_row = pc.in_dim / 256u;
+    const uint row_block = row * blocks_per_row;
+    const uint x_row = tok * pc.in_dim;
+    float sumg = 0.0f;
+    float sumu = 0.0f;
+
+    for (uint block = 0u; block < blocks_per_row; block++) {
+        if (tile_tok == 0u) {
+            const uint group = lane / 4u;
+            const uint lane_part = lane % 4u;
+            const uint ql_base = (group >> 1u) * 32u + lane_part * 8u;
+            const uint q_shift = (group & 1u) * 4u;
+            const uint value_base = group * 32u + lane_part * 8u;
+            const uint hmask = 1u << group;
+            const block_q5_k bg = pc.wg.blocks[row_block + block];
+            const block_q5_k bu = pc.wu.blocks[row_block + block];
+
+            if (group < 4u) {
+                d_gate[group] = f16_bits(bg.d) * float(
+                    uint(bg.scales[group] & 63u));
+                min_gate[group] = f16_bits(bg.dmin) * float(
+                    uint(bg.scales[group + 4u] & 63u));
+                d_up[group] = f16_bits(bu.d) * float(
+                    uint(bu.scales[group] & 63u));
+                min_up[group] = f16_bits(bu.dmin) * float(
+                    uint(bu.scales[group + 4u] & 63u));
+            } else {
+                const uint scg = uint(bg.scales[group + 4u] & 15u) |
+                    (uint(bg.scales[group - 4u] >> 6u) << 4u);
+                const uint mng = uint(bg.scales[group + 4u] >> 4u) |
+                    (uint(bg.scales[group] >> 6u) << 4u);
+                const uint scu = uint(bu.scales[group + 4u] & 15u) |
+                    (uint(bu.scales[group - 4u] >> 6u) << 4u);
+                const uint mnu = uint(bu.scales[group + 4u] >> 4u) |
+                    (uint(bu.scales[group] >> 6u) << 4u);
+                d_gate[group] = f16_bits(bg.d) * float(scg);
+                min_gate[group] = f16_bits(bg.dmin) * float(mng);
+                d_up[group] = f16_bits(bu.d) * float(scu);
+                min_up[group] = f16_bits(bu.dmin) * float(mnu);
+            }
+
+            [[unroll]] for (uint k = 0u; k < 8u; k++) {
+                const uint q4g = (uint(bg.qs[ql_base + k]) >> q_shift) & 15u;
+                const uint q4u = (uint(bu.qs[ql_base + k]) >> q_shift) & 15u;
+                q_gate[value_base + k] = q4g +
+                    (((uint(bg.qh[lane_part * 8u + k]) & hmask) != 0u)
+                         ? 16u : 0u);
+                q_up[value_base + k] = q4u +
+                    (((uint(bu.qh[lane_part * 8u + k]) & hmask) != 0u)
+                         ? 16u : 0u);
+            }
+        }
+        barrier();
+
+        const uint group = lane / 4u;
+        const uint lane_part = lane % 4u;
+        const uint value_base = group * 32u + lane_part * 8u;
+        const uint x_base = block * 256u + value_base;
+        const vec4 x0 = pc.x.data[(x_row + x_base) / 4u];
+        const vec4 x1 = pc.x.data[(x_row + x_base + 4u) / 4u];
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            sumg += (d_gate[group] * float(q_gate[value_base + k]) -
+                     min_gate[group]) * x0[k];
+            sumu += (d_up[group] * float(q_up[value_base + k]) -
+                     min_up[group]) * x0[k];
+        }
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            sumg += (d_gate[group] * float(q_gate[value_base + 4u + k]) -
+                     min_gate[group]) * x1[k];
+            sumu += (d_up[group] * float(q_up[value_base + 4u + k]) -
+                     min_up[group]) * x1[k];
+        }
+        barrier();
+    }
+
+    const float g = subgroupAdd(sumg);
+    const float u = subgroupAdd(sumu);
+    const uint o = tok * pc.out_dim + row;
+    if (gl_SubgroupInvocationID == 0u) {
+        if (pc.store_gate_up != 0u) {
+            pc.dst_gate.data[o] = g;
+            pc.dst_up.data[o] = u;
+        }
+        float gv = g;
+        float uv = u;
+        if (pc.clamp > 1.0e-6f) {
+            gv = min(gv, pc.clamp);
+            uv = clamp(uv, -pc.clamp, pc.clamp);
+        }
+        const float silu = gv / (1.0f + exp(-gv));
+        pc.dst_mid.data[o] = silu * uv;
+    }
+}

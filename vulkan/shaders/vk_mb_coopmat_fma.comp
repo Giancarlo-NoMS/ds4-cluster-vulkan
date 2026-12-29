@@ -1,0 +1,52 @@
+// vk_mb_coopmat_fma.comp — baseline for the P6.6 coopmat probe: the
+// same 16x16x16 f16 tile GEMM with plain FMA math (8 outputs per lane,
+// 16-FMA dots), the way the current attention kernels accumulate.
+// Same buffers/loop as vk_mb_coopmat.comp so the A/B is shape-identical.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_NV_explicit_typecast : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(buffer_reference, std430) readonly buffer RefF16 { float16_t v[]; };
+layout(buffer_reference, std430) buffer RefF16W { float16_t v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF16 a;        // f16 [tiles][16][16] row-major
+    RefF16 b;        // f16 [tiles][16][16] row-major
+    RefF16W c;       // f16 [tiles][16][16] row-major (result of last it)
+    uint tiles;      // number of tiles in the ring (>= workgroups)
+    uint iters;      // tile muls per workgroup
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint wg = gl_WorkGroupID.x;
+    const uint lane = gl_LocalInvocationID.x;
+    /* lane owns C rows [lane/4 * 2 ...]: 8 outputs = rows r = lane>>2,
+     * cols c = (lane&3)*4 + i for i in 0..3, and rows r+8. */
+    const uint r0 = lane >> 2u;
+    const uint c0 = (lane & 3u) * 4u;
+    const uint t = wg;   /* hot tile: A/B stay in L1 across iterations */
+    for (uint it = 0u; it < pc.iters; it++) {
+        const uint off = t * 256u;
+        float16_t acc[8];
+        for (uint i = 0u; i < 8u; i++) acc[i] = float16_t(0.0f);
+        for (uint k = 0u; k < 16u; k++) {
+            const float16_t av = pc.a.v[off + r0 * 16u + k];
+            const float16_t av2 = pc.a.v[off + (r0 + 8u) * 16u + k];
+            for (uint i = 0u; i < 4u; i++) {
+                const float16_t bv = pc.b.v[off + k * 16u + c0 + i];
+                acc[i] += av * bv;
+                acc[4u + i] += av2 * bv;
+            }
+        }
+        for (uint i = 0u; i < 4u; i++) {
+            pc.c.v[off + r0 * 16u + c0 + i] = acc[i];
+            pc.c.v[off + (r0 + 8u) * 16u + c0 + i] = acc[4u + i];
+        }
+    }
+}

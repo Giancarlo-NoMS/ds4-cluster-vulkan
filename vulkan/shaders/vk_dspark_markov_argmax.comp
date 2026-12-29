@@ -1,0 +1,137 @@
+// vk_dspark_markov_argmax.comp — fused DSpark Markov bias + argmax.
+//
+// Computes
+//   argmax_i(logits[i] + W2[i] . dequant(W1[prev]))
+// while logits and both Q8_0 matrices remain GPU-visible.  Only the encoded
+// 8-byte winning index is read by the CPU.  This replaces the Vulkan fallback
+// which copied a ~0.5 MiB logits row and scanned ~35 MiB of W2 on the CPU for
+// every draft token.
+//
+// Stage 0 uses one Wave32 per workgroup. Four lanes cover each 32-value Q8
+// block (eight values per lane), as in vk_matvec_q8_0: because W1 and W2 are
+// both Q8_0, the dot becomes d1*d2*sum(q1*q2) and needs only ONE subgroup
+// reduction per vocabulary row. W1's eight values remain in registers while
+// a wave strides across rows. One candidate per workgroup goes to scratch.
+// Stage 1 reduces those candidates and writes {~index, 1}; ds4.c consumes the
+// low 32 bits and treats the high word as a non-zero validity marker.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_NV_explicit_typecast : require
+
+struct block_q8_0 {
+    uint16_t d;
+    int8_t qs[32];
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ8 {
+    block_q8_0 blocks[];
+};
+layout(buffer_reference, std430) readonly buffer RefF32 {
+    float data[];
+};
+layout(buffer_reference, std430) buffer RefU32 {
+    uint data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefF32 logits;
+    RefQ8  w1_row;
+    RefQ8  w2;
+    RefU32 scratch;  // pairs: {floatBits(value), index}
+    RefU32 out_key;  // two u32 words: {~index, validity}
+    uint vocab;
+    uint rank_blocks;
+    uint stage;
+    uint n_groups;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+const float NEG_MAX = -3.402823466e+38f;
+
+float q8_scale(uint16_t bits) {
+    return unpackFloat2x16(uint(bits)).x;
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+
+    if (pc.stage == 0u) {
+        const uint block = lane >> 2u;       // 0..7 Q8 blocks
+        const uint slice = (lane & 3u) * 8u; // eight q values in the block
+        float d1 = 0.0f;
+        int q10 = 0, q11 = 0, q12 = 0, q13 = 0;
+        int q14 = 0, q15 = 0, q16 = 0, q17 = 0;
+        if (block < pc.rank_blocks) {
+            const block_q8_0 a = pc.w1_row.blocks[block];
+            d1 = q8_scale(a.d);
+            q10 = int(a.qs[slice + 0u]); q11 = int(a.qs[slice + 1u]);
+            q12 = int(a.qs[slice + 2u]); q13 = int(a.qs[slice + 3u]);
+            q14 = int(a.qs[slice + 4u]); q15 = int(a.qs[slice + 5u]);
+            q16 = int(a.qs[slice + 6u]); q17 = int(a.qs[slice + 7u]);
+        }
+
+        float best_value = NEG_MAX;
+        uint best_index = 0xffffffffu;
+        for (uint row = gl_WorkGroupID.x;
+             row < pc.vocab; row += pc.n_groups) {
+            const uint row_base = row * pc.rank_blocks;
+            float partial = 0.0f;
+            if (block < pc.rank_blocks) {
+                const block_q8_0 b = pc.w2.blocks[row_base + block];
+                const int isum =
+                    q10 * int(b.qs[slice + 0u]) +
+                    q11 * int(b.qs[slice + 1u]) +
+                    q12 * int(b.qs[slice + 2u]) +
+                    q13 * int(b.qs[slice + 3u]) +
+                    q14 * int(b.qs[slice + 4u]) +
+                    q15 * int(b.qs[slice + 5u]) +
+                    q16 * int(b.qs[slice + 6u]) +
+                    q17 * int(b.qs[slice + 7u]);
+                partial = d1 * q8_scale(b.d) * float(isum);
+            }
+            const float acc = subgroupAdd(partial);
+            if (lane == 0u) {
+                const float value = pc.logits.data[row] + acc;
+                if (value > best_value ||
+                    (value == best_value && row < best_index)) {
+                    best_value = value;
+                    best_index = row;
+                }
+            }
+        }
+
+        if (lane == 0u) {
+            pc.scratch.data[2u * gl_WorkGroupID.x] =
+                floatBitsToUint(best_value);
+            pc.scratch.data[2u * gl_WorkGroupID.x + 1u] = best_index;
+        }
+        return;
+    }
+
+    float best_value = NEG_MAX;
+    uint best_index = 0xffffffffu;
+    for (uint i = lane; i < pc.n_groups; i += 32u) {
+        const float value = uintBitsToFloat(pc.scratch.data[2u * i]);
+        const uint index = pc.scratch.data[2u * i + 1u];
+        if (value > best_value ||
+            (value == best_value && index < best_index)) {
+            best_value = value;
+            best_index = index;
+        }
+    }
+    const float max_value = subgroupMax(best_value);
+    const uint candidate =
+        best_value == max_value ? best_index : 0xffffffffu;
+    const uint min_index = subgroupMin(candidate);
+    if (lane == 0u) {
+        pc.out_key.data[0] = ~min_index;
+        pc.out_key.data[1] = 1u;
+    }
+}

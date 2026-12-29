@@ -1,0 +1,132 @@
+// vk_matvec_q6_k_f32_tm2.comp — dedicated two-token Q6_K x F32 kernel for the
+// exact verify band (QSA attn_k/attn_v and the single Q6_K GDN attn_gate
+// layer).
+//
+// Verbatim copy of the production four-row Q6_K x F32 kernel
+// (vk_matvec_q6_k_rows4.comp): one 8-lane cluster per output row, the
+// 256-value F32 activation staged in LDS and shared by the four clusters,
+// the same per-byte ql/qh/scales decode, subtraction of 32, clustered
+// reduction and sublane-0 accumulation.  The only new property is the token
+// loop: each Q6_K block is loaded once per lane and reused by both token
+// columns (the activation tile is staged for both columns before the
+// barrier), halving the Q6_K weight traffic of two independent GEMVs while
+// keeping each column's arithmetic independent.
+//
+// Selected only by the explicit GDN entry
+// (ds4_gpu_matmul_q6_k_f32_tm2_tensor) at n_tok == 2; M=1 and n_tok >= 8
+// keep their existing kernels.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+struct block_q6_k {
+    uint8_t ql[128];
+    uint8_t qh[64];
+    int8_t scales[16];
+    uint16_t d;
+};
+
+layout(buffer_reference, std430) readonly buffer RefQ6K {
+    block_q6_k blocks[];
+};
+layout(buffer_reference, std430) readonly buffer RefF32 {
+    vec4 data[];
+};
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefQ6K w;
+    RefF32 x;
+    RefF32Out dst;
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+shared float sx[2u * 256u];
+
+float f16_bits(uint16_t bits) {
+    return unpackFloat2x16(uint(bits)).x;
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint cluster = lane >> 3u;
+    const uint group = lane & 7u;
+    const uint row = gl_WorkGroupID.x * 4u + cluster;
+    const uint tok0 = gl_WorkGroupID.y * 2u;
+    const bool row_valid = row < pc.out_dim;
+    const bool tok0_valid = tok0 < pc.n_tok;
+    const bool tok1_valid = (tok0 + 1u) < pc.n_tok;
+    const uint blocks_per_row = pc.in_dim / 256u;
+    const uint row_base = row * blocks_per_row;
+    float sumf[2];
+    sumf[0] = 0.0f;
+    sumf[1] = 0.0f;
+
+    for (uint block = 0u; block < blocks_per_row; block++) {
+        /* Stage both token columns' 256-value activation tile before the
+         * barrier. */
+        for (uint i = lane; i < 256u; i += 32u) {
+            const uint e0 = tok0 * pc.in_dim + block * 256u + i;
+            sx[i] = tok0_valid ? pc.x.data[e0 / 4u][e0 & 3u] : 0.0f;
+            const uint e1 = (tok0 + 1u) * pc.in_dim + block * 256u + i;
+            sx[256u + i] =
+                tok1_valid ? pc.x.data[e1 / 4u][e1 & 3u] : 0.0f;
+        }
+        barrier();
+
+        if (row_valid) {
+            const uint wb = row_base + block;
+            /* One Q6_K block load per lane, reused by both token columns. */
+            const block_q6_k b = pc.w.blocks[wb];
+            const float d = f16_bits(b.d);
+            [[unroll]] for (uint t = 0u; t < 2u; t++) {
+                if (t == 0u ? !tok0_valid : !tok1_valid) continue;
+                float local = 0.0f;
+                [[unroll]] for (uint j = 0u; j < 32u; j += 4u) {
+                    const uint index = group * 32u + j;
+                    [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                        const uint idx = index + k;
+                        const uint half_block = idx / 128u;
+                        const uint within = idx & 127u;
+                        const uint quarter = within / 32u;
+                        const uint pos = within & 31u;
+                        const uint ql_base = half_block * 64u +
+                                             (quarter & 1u) * 32u;
+                        const uint ql_byte = uint(b.ql[ql_base + pos]);
+                        const uint low = quarter < 2u
+                            ? ql_byte & 15u : ql_byte >> 4u;
+                        const uint high =
+                            (uint(b.qh[half_block * 32u + pos]) >>
+                             (quarter * 2u)) & 3u;
+                        const int q = int(low | (high << 4u)) - 32;
+                        const int sc = int(b.scales[idx / 16u]);
+                        local += d * float(sc * q) * sx[t * 256u + idx];
+                    }
+                }
+                const float cluster_sum =
+                    subgroupClusteredAdd(local, 8u);
+                if (group == 0u) sumf[t] += cluster_sum;
+            }
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint t = 0u; t < 2u; t++) {
+        if (row_valid && group == 0u && (tok0 + t) < pc.n_tok)
+            pc.dst.data[(tok0 + t) * pc.out_dim + row] = sumf[t];
+    }
+}

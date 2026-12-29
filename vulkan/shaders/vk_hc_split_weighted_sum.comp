@@ -1,0 +1,113 @@
+// vk_hc_split_weighted_sum.comp — decode fused HC pre-sublayer operation,
+// mirror of Metal kernel_dsv4_hc_split_weighted_sum (HC=4 only): one
+// workgroup per token row; thread 0 runs the HC=4 mixer split (pre/post/
+// comb Sinkhorn) into the split row and publishes the four pre weights in
+// shared memory; then all threads collapse the four residual HC streams
+// into the embedding row:
+//   out[d] = sum_h x[row][h][d] * pre[h]
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 mix;    // f32 [n_rows][mix_hc]
+    RefF32 scale;  // f32 [3]
+    RefF32 base;   // f32 [n_rows][mix_hc]
+    RefF32 x;      // f32 [n_rows][n_hc][n_embd]
+    RefF32W split; // f32 [n_rows][mix_hc]
+    RefF32W dst;   // f32 [n_rows][n_embd]
+    uint n_rows;
+    uint n_embd;
+    uint mix_hc;
+    uint sinkhorn_iters;
+    float eps;
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+shared float pre_shmem[4];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    if (row >= pc.n_rows) return;
+
+    if (tid == 0u) {
+        const float epsv = pc.eps;
+        const float pre_scale = pc.scale.v[0];
+        const float post_scale = pc.scale.v[1];
+        const float comb_scale = pc.scale.v[2];
+        const uint b = row * pc.mix_hc;
+
+        const vec4 pre_z = vec4(pc.mix.v[b+0u], pc.mix.v[b+1u], pc.mix.v[b+2u], pc.mix.v[b+3u]) * pre_scale +
+                           vec4(pc.base.v[0u], pc.base.v[1u], pc.base.v[2u], pc.base.v[3u]);
+        const vec4 pre = 1.0f / (1.0f + exp(-pre_z)) + vec4(epsv);
+        pc.split.v[b+0u] = pre.x; pc.split.v[b+1u] = pre.y;
+        pc.split.v[b+2u] = pre.z; pc.split.v[b+3u] = pre.w;
+        pre_shmem[0] = pre.x; pre_shmem[1] = pre.y;
+        pre_shmem[2] = pre.z; pre_shmem[3] = pre.w;
+
+        const vec4 post_z = vec4(pc.mix.v[b+4u], pc.mix.v[b+5u], pc.mix.v[b+6u], pc.mix.v[b+7u]) * post_scale +
+                            vec4(pc.base.v[4u], pc.base.v[5u], pc.base.v[6u], pc.base.v[7u]);
+        const vec4 post = 2.0f / (1.0f + exp(-post_z));
+        pc.split.v[b+4u] = post.x; pc.split.v[b+5u] = post.y;
+        pc.split.v[b+6u] = post.z; pc.split.v[b+7u] = post.w;
+
+        vec4 r0 = vec4(pc.mix.v[b+8u], pc.mix.v[b+9u], pc.mix.v[b+10u], pc.mix.v[b+11u]) * comb_scale +
+                  vec4(pc.base.v[8u], pc.base.v[9u], pc.base.v[10u], pc.base.v[11u]);
+        vec4 r1 = vec4(pc.mix.v[b+12u], pc.mix.v[b+13u], pc.mix.v[b+14u], pc.mix.v[b+15u]) * comb_scale +
+                  vec4(pc.base.v[12u], pc.base.v[13u], pc.base.v[14u], pc.base.v[15u]);
+        vec4 r2 = vec4(pc.mix.v[b+16u], pc.mix.v[b+17u], pc.mix.v[b+18u], pc.mix.v[b+19u]) * comb_scale +
+                  vec4(pc.base.v[16u], pc.base.v[17u], pc.base.v[18u], pc.base.v[19u]);
+        vec4 r3 = vec4(pc.mix.v[b+20u], pc.mix.v[b+21u], pc.mix.v[b+22u], pc.mix.v[b+23u]) * comb_scale +
+                  vec4(pc.base.v[20u], pc.base.v[21u], pc.base.v[22u], pc.base.v[23u]);
+
+        const float m0 = max(max(r0.x, r0.y), max(r0.z, r0.w));
+        const float m1 = max(max(r1.x, r1.y), max(r1.z, r1.w));
+        const float m2 = max(max(r2.x, r2.y), max(r2.z, r2.w));
+        const float m3 = max(max(r3.x, r3.y), max(r3.z, r3.w));
+
+        r0 = exp(r0 - vec4(m0));
+        r1 = exp(r1 - vec4(m1));
+        r2 = exp(r2 - vec4(m2));
+        r3 = exp(r3 - vec4(m3));
+
+        r0 = r0 * (1.0f / (r0.x + r0.y + r0.z + r0.w)) + vec4(epsv);
+        r1 = r1 * (1.0f / (r1.x + r1.y + r1.z + r1.w)) + vec4(epsv);
+        r2 = r2 * (1.0f / (r2.x + r2.y + r2.z + r2.w)) + vec4(epsv);
+        r3 = r3 * (1.0f / (r3.x + r3.y + r3.z + r3.w)) + vec4(epsv);
+
+        vec4 col_inv = 1.0f / (r0 + r1 + r2 + r3 + vec4(epsv));
+        r0 *= col_inv; r1 *= col_inv; r2 *= col_inv; r3 *= col_inv;
+
+        for (uint iter = 1u; iter < pc.sinkhorn_iters; ++iter) {
+            r0 *= 1.0f / (r0.x + r0.y + r0.z + r0.w + epsv);
+            r1 *= 1.0f / (r1.x + r1.y + r1.z + r1.w + epsv);
+            r2 *= 1.0f / (r2.x + r2.y + r2.z + r2.w + epsv);
+            r3 *= 1.0f / (r3.x + r3.y + r3.z + r3.w + epsv);
+
+            col_inv = 1.0f / (r0 + r1 + r2 + r3 + vec4(epsv));
+            r0 *= col_inv; r1 *= col_inv; r2 *= col_inv; r3 *= col_inv;
+        }
+
+        pc.split.v[b+8u] = r0.x; pc.split.v[b+9u] = r0.y; pc.split.v[b+10u] = r0.z; pc.split.v[b+11u] = r0.w;
+        pc.split.v[b+12u] = r1.x; pc.split.v[b+13u] = r1.y; pc.split.v[b+14u] = r1.z; pc.split.v[b+15u] = r1.w;
+        pc.split.v[b+16u] = r2.x; pc.split.v[b+17u] = r2.y; pc.split.v[b+18u] = r2.z; pc.split.v[b+19u] = r2.w;
+        pc.split.v[b+20u] = r3.x; pc.split.v[b+21u] = r3.y; pc.split.v[b+22u] = r3.z; pc.split.v[b+23u] = r3.w;
+    }
+
+    barrier();
+
+    const uint x_base = row * 4u * pc.n_embd;
+    for (uint d = tid; d < pc.n_embd; d += 256u) {
+        float acc = 0.0f;
+        acc += pc.x.v[x_base + 0u * pc.n_embd + d] * pre_shmem[0];
+        acc += pc.x.v[x_base + 1u * pc.n_embd + d] * pre_shmem[1];
+        acc += pc.x.v[x_base + 2u * pc.n_embd + d] * pre_shmem[2];
+        acc += pc.x.v[x_base + 3u * pc.n_embd + d] * pre_shmem[3];
+        pc.dst.v[row * pc.n_embd + d] = acc;
+    }
+}

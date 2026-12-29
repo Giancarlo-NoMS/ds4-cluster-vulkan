@@ -1,0 +1,73 @@
+// vk_qwen_moe_union_list.comp — P4.3b routed MoE union rowlist builder.
+//
+// Input: the per-row device top-k selection [n_tokens][n_slots] produced by
+// the exact M=1 selector.  Output:
+//   m1[i]  = expert id when that (row,slot) is the ONLY occurrence of the
+//            expert across the band (or when the multiplcity is > 2, in
+//            which case every occurrence stays on the exact M=1 path);
+//            0xFFFFFFFF when the entry is consumed by a pair.
+//   pairs  = compact {expert, row0, slot0, row1, slot1} for experts selected
+//            by exactly two rows (m_e = 2).
+//   n_pairs = atomic counter reset by this dispatch.
+//
+// The builder is deliberately one workgroup so the atomic counter and the
+// m1 sentinel writes are ordered.  It is generic in n_tokens; the caller
+// enables the pair consumer only for the M=2 band.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) buffer RefU32W { uint v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefU32  selected;   /* [n_tokens][n_slots] */
+    RefU32W m1;         /* [n_tokens][n_slots] out */
+    RefU32W pairs;      /* [cap_pairs][5] out */
+    RefU32W n_pairs;    /* [1] out, reset by this dispatch */
+    uint n_tokens;
+    uint n_slots;
+    uint n_experts;
+    uint cap_pairs;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint lane = gl_LocalInvocationIndex;
+    if (lane == 0u) pc.n_pairs.v[0] = 0u;
+    barrier();
+    const uint total = pc.n_tokens * pc.n_slots;
+    for (uint i = lane; i < total; i += 32u) {
+        const uint expert = pc.selected.v[i];
+        uint first = i;
+        uint count = 0u;
+        for (uint j = 0u; j < total; j++) {
+            if (j == i) continue;
+            if (pc.selected.v[j] == expert) {
+                count++;
+                if (j < first) first = j;
+            }
+        }
+        if (count != 1u) {
+            /* Unique expert or m_e > 2: keep the exact M=1 selected path. */
+            pc.m1.v[i] = expert;
+            continue;
+        }
+        pc.m1.v[i] = 0xFFFFFFFFu;
+        if (first == i) {
+            for (uint j = i + 1u; j < total; j++) {
+                if (pc.selected.v[j] != expert) continue;
+                const uint idx = atomicAdd(pc.n_pairs.v[0], 1u);
+                if (idx < pc.cap_pairs) {
+                    pc.pairs.v[idx * 5u + 0u] = expert;
+                    pc.pairs.v[idx * 5u + 1u] = i / pc.n_slots;
+                    pc.pairs.v[idx * 5u + 2u] = i % pc.n_slots;
+                    pc.pairs.v[idx * 5u + 3u] = j / pc.n_slots;
+                    pc.pairs.v[idx * 5u + 4u] = j % pc.n_slots;
+                }
+                break;
+            }
+        }
+    }
+}

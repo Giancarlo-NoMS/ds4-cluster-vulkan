@@ -1,0 +1,243 @@
+// vk_qwen_attention_wmma_dense.comp — dense causal Qwen4Exp sparse-attention
+// prefill kernel using cooperative matrices.
+//
+// Scope: only valid when the QSA selected set covers the full causal prefix
+// for every query in the batch, i.e. position + n_tokens <= 2051
+// (top_k + compress_ratio - 1).  The caller enforces that condition; the
+// kernel then ignores the per-query selected list and walks the raw K/V
+// cache positions 0..query_pos.
+//
+// Arithmetic: blockwise softmax (two passes) with F16 cooperative matrices
+// and F32 accumulation.  Q is rounded from F32 to F16 and the softmax
+// probabilities are rounded to F16 for the PV product, so this kernel is
+// numerically close to, but not bit-identical with, the production online
+// per-key F32 path.
+//
+// Geometry: one subgroup (32 lanes) per (query head, 16-token block).
+// Grid: (n_head, ceil(n_tokens/16)).
+
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_NV_explicit_typecast : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32  q;             // f32 [n_tokens][n_head][256]
+    RefU32  key_bf16;      // bf16 packed [positions][n_head_kv][256]
+    RefU32  value_bf16;    // bf16 packed [positions][n_head_kv][256]
+    RefF32W dst;           // f32 [n_tokens][n_head][256]
+    uint n_tokens;
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint position;
+    uint q_token_stride;
+    uint dst_token_stride;
+    float scale;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+#define RB 16u
+#define HD 256u
+#define KT 16u
+
+coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> cm_a;
+coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> cm_b;
+coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cm_s;
+coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cm_o[16];
+
+shared float16_t q_tile[RB * HD];
+shared float16_t k_tile[KT * HD];
+shared float16_t v_tile[KT * HD];
+shared float16_t p_tile[RB * KT];
+shared float s_tile[RB * KT];
+shared float o_tile[RB * KT];
+shared float row_max[RB];
+shared float row_sum[RB];
+
+/* Decode one packed BF16 (low/high half of a uint) to F32. */
+float bf16_at(RefU32 buf, uint elem) {
+    const uint word = buf.v[elem >> 1u];
+    const uint bits = (elem & 1u) != 0u ? (word >> 16u) : (word & 0xffffu);
+    return uintBitsToFloat(bits << 16u);
+}
+
+/* Stage a 16-key x 256-dim BF16 cache tile into LDS as IEEE F16. */
+#define STAGE_KV(TILE, BUF, KEY0, KVH)                                        \
+    do {                                                                      \
+        for (uint n = 0u; n < KT; n++) {                                      \
+            const uint base = ((KEY0 + n) * pc.n_head_kv + (KVH)) * HD;       \
+            for (uint j = 0u; j < 4u; j++) {                                  \
+                const uint d = lane + 32u * j;                                \
+                const bool oob = (KEY0 + n) >= pc.position + pc.n_tokens;     \
+                const uint word = oob ? 0u : (BUF).v[(base >> 1u) + d];       \
+                const float lo = uintBitsToFloat((word & 0xffffu) << 16u);    \
+                const float hi = uintBitsToFloat((word & 0xffff0000u));       \
+                TILE[n * HD + 2u * d] = float16_t(lo);                        \
+                TILE[n * HD + 2u * d + 1u] = float16_t(hi);                   \
+            }                                                                 \
+        }                                                                     \
+    } while (false)
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint head = gl_WorkGroupID.x;
+    const uint row0 = gl_WorkGroupID.y * RB;
+    if (head >= pc.n_head || row0 >= pc.n_tokens) return;
+    if (pc.head_dim != HD) return;
+    const uint kv_group = pc.n_head / pc.n_head_kv;
+    const uint kv_head = head / kv_group;
+    const bool row_valid = (row0 + lane) < pc.n_tokens;
+    const uint max_query = row0 + RB - 1u < pc.n_tokens - 1u
+        ? row0 + RB - 1u : pc.n_tokens - 1u;
+    const uint key_end = pc.position + max_query; /* inclusive */
+    const float scale = pc.scale;
+
+    /* Stage Q block [16 x 256] as F16. Invalid rows are zeroed. */
+    for (uint i = lane; i < RB * HD / 2u; i += 32u) {
+        const uint r = (2u * i) / HD;
+        const uint d = (2u * i) % HD;
+        const uint tok = row0 + r;
+        float lo = 0.0f, hi = 0.0f;
+        if (tok < pc.n_tokens) {
+            const uint qb = tok * pc.q_token_stride + head * HD + d;
+            lo = pc.q.v[qb];
+            hi = pc.q.v[qb + 1u];
+        }
+        q_tile[2u * i] = float16_t(lo);
+        q_tile[2u * i + 1u] = float16_t(hi);
+    }
+    if (lane < RB) row_max[lane] = -3.402823466e+38f;
+    memoryBarrierShared();
+    barrier();
+
+    /* Pass 1: row max over the causal prefix. */
+    for (uint key0 = 0u; key0 <= key_end; key0 += KT) {
+        STAGE_KV(k_tile, pc.key_bf16, key0, kv_head);
+        memoryBarrierShared();
+        barrier();
+
+        cm_s = coopmat<float, gl_ScopeSubgroup, 16, 16,
+                       gl_MatrixUseAccumulator>(0);
+        [[unroll]] for (uint g = 0u; g < HD / 16u; g++) {
+            coopMatLoad(cm_a, q_tile, g * 16u, HD,
+                        gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(cm_b, k_tile, g * 16u, HD,
+                        gl_CooperativeMatrixLayoutColumnMajor);
+            cm_s = coopMatMulAdd(cm_a, cm_b, cm_s);
+        }
+        coopMatStore(cm_s, s_tile, 0u, KT,
+                     gl_CooperativeMatrixLayoutRowMajor);
+        memoryBarrierShared();
+        barrier();
+
+        if (lane < RB && row_valid) {
+            const uint qpos = pc.position + row0 + lane;
+            float m = row_max[lane];
+            [[unroll]] for (uint c = 0u; c < KT; c++) {
+                if (key0 + c <= qpos)
+                    m = max(m, s_tile[lane * KT + c] * scale);
+            }
+            row_max[lane] = m;
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+
+    /* Initialize the 16 output accumulators. */
+    [[unroll]] for (uint nt = 0u; nt < HD / 16u; nt++) {
+        cm_o[nt] = coopmat<float, gl_ScopeSubgroup, 16, 16,
+                           gl_MatrixUseAccumulator>(0);
+    }
+    if (lane < RB) row_sum[lane] = 0.0f;
+    memoryBarrierShared();
+    barrier();
+
+    /* Pass 2: probabilities and PV accumulation. */
+    for (uint key0 = 0u; key0 <= key_end; key0 += KT) {
+        STAGE_KV(k_tile, pc.key_bf16, key0, kv_head);
+        memoryBarrierShared();
+        barrier();
+
+        cm_s = coopmat<float, gl_ScopeSubgroup, 16, 16,
+                       gl_MatrixUseAccumulator>(0);
+        [[unroll]] for (uint g = 0u; g < HD / 16u; g++) {
+            coopMatLoad(cm_a, q_tile, g * 16u, HD,
+                        gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(cm_b, k_tile, g * 16u, HD,
+                        gl_CooperativeMatrixLayoutColumnMajor);
+            cm_s = coopMatMulAdd(cm_a, cm_b, cm_s);
+        }
+        coopMatStore(cm_s, s_tile, 0u, KT,
+                     gl_CooperativeMatrixLayoutRowMajor);
+        memoryBarrierShared();
+        barrier();
+
+        if (lane < RB && row_valid) {
+            const uint qpos = pc.position + row0 + lane;
+            const float m = row_max[lane];
+            float sum = 0.0f;
+            [[unroll]] for (uint c = 0u; c < KT; c++) {
+                float p = 0.0f;
+                if (key0 + c <= qpos) {
+                    const float f = float16_t(exp(s_tile[lane * KT + c] *
+                                                  scale - m));
+                    p = f;
+                }
+                p_tile[lane * KT + c] = float16_t(p);
+                sum += p;
+            }
+            row_sum[lane] += sum;
+        }
+        memoryBarrierShared();
+        barrier();
+
+        STAGE_KV(v_tile, pc.value_bf16, key0, kv_head);
+        memoryBarrierShared();
+        barrier();
+
+        [[unroll]] for (uint nt = 0u; nt < HD / 16u; nt++) {
+            coopMatLoad(cm_a, p_tile, 0u, KT,
+                        gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(cm_b, v_tile, nt * 16u, HD,
+                        gl_CooperativeMatrixLayoutRowMajor);
+            cm_o[nt] = coopMatMulAdd(cm_a, cm_b, cm_o[nt]);
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+
+    /* Store O / l. */
+    [[unroll]] for (uint nt = 0u; nt < HD / 16u; nt++) {
+        coopMatStore(cm_o[nt], o_tile, 0u, KT,
+                     gl_CooperativeMatrixLayoutRowMajor);
+        memoryBarrierShared();
+        barrier();
+        for (uint e = lane; e < RB * KT; e += 32u) {
+            const uint r = e / KT;
+            const uint c = e % KT;
+            const uint tok = row0 + r;
+            if (tok < pc.n_tokens) {
+                const float l = row_sum[r];
+                pc.dst.v[tok * pc.dst_token_stride + head * HD +
+                         nt * 16u + c] =
+                    l == 0.0f ? 0.0f : o_tile[e] / l;
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+}

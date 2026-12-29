@@ -1,0 +1,40 @@
+// Qwen Q8 expert slot merge. Remote/sentinel ids are outside [0, n_owned);
+// do not read their stale partials, which can contain NaN/Inf from an earlier
+// workspace use. The generic HC reducer keeps its original semantics.
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) readonly buffer RefF32 { float v[]; };
+layout(buffer_reference, std430) readonly buffer RefU32 { uint v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefF32 x;       // f32 [n_tokens][n_slots][n_embd]
+    RefF32 w;       // f32 [n_tokens][n_slots]
+    RefU32 selected; // u32 [n_tokens][n_slots], local ids or sentinel
+    RefF32W dst;    // f32 [n_tokens][n_embd]
+    uint n_embd;
+    uint n_hc;
+    uint n_tokens;
+    uint w_token_stride;
+    uint n_owned;
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    const uint n_elem = pc.n_embd * pc.n_tokens;
+    if (gid >= n_elem) return;
+
+    const uint d = gid % pc.n_embd;
+    const uint t = gid / pc.n_embd;
+    const uint x_base = t * pc.n_hc * pc.n_embd + d;
+    float acc = 0.0f;
+    for (uint h = 0u; h < pc.n_hc; h++) {
+        if (pc.selected.v[t * pc.n_hc + h] >= pc.n_owned) continue;
+        const float weight = pc.w.v[t * pc.w_token_stride + h];
+        acc += pc.x.v[x_base + h * pc.n_embd] * weight;
+    }
+    pc.dst.v[gid] = acc;
+}

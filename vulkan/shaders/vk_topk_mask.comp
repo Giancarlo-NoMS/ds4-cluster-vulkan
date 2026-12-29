@@ -1,0 +1,46 @@
+// vk_topk_mask.comp — dense compressed-KV mask, mirror of Metal
+// kernel_dsv4_topk_mask + kernel_dsv4_topk_mask_scatter in one shader,
+// selected by the phase push constant:
+//   phase 0: mask[i] = -INFINITY for all n_comp * n_tokens entries
+//   phase 1: mask[topk[k] + t*n_comp] = 0.0 for valid indices (scatter)
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430) readonly buffer RefI32 { int v[]; };
+layout(buffer_reference, std430) buffer RefF32W { float v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RefI32 topk;    // i32 [n_tokens][top_k]
+    RefF32W mask;   // f32 [n_tokens][n_comp]
+    uint n_comp;
+    uint n_tokens;
+    uint top_k;
+    uint phase;     // 0 = fill -inf, 1 = scatter 0
+} pc;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define NEG_INF intBitsToFloat(0xff800000)
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+
+    if (pc.phase == 0u) {
+        const uint n = pc.n_comp * pc.n_tokens;
+        if (gid >= n) return;
+        const uint ic = gid % pc.n_comp;
+        const uint it = gid / pc.n_comp;
+        pc.mask.v[ic + it * pc.n_comp] = NEG_INF;
+        return;
+    }
+
+    const uint n = pc.top_k * pc.n_tokens;
+    if (gid >= n) return;
+    const uint ik = gid % pc.top_k;
+    const uint it = gid / pc.top_k;
+    const int idx = pc.topk.v[ik + it * pc.top_k];
+    if (idx >= 0 && uint(idx) < pc.n_comp) {
+        pc.mask.v[uint(idx) + it * pc.n_comp] = 0.0f;
+    }
+}

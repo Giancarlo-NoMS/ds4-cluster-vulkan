@@ -1,0 +1,93 @@
+// vk_matvec_iq3_xxs.comp — IQ3_XXS matvec for the Qwen4Exp Vulkan path.
+//
+// IQ3_XXS stores 256 values in a 98-byte block: 64 bytes of 8-value grid
+// codes followed by 32 bytes of packed sign/scale metadata. Four wave32
+// lanes form one 8-value pair per chunk. The geometry is conservative for
+// Radeon 780M/RDNA3: one wave32 per output row, no LDS, fp32 accumulation.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_GOOGLE_include_directive : require
+
+struct block_iq3_xxs {
+    uint16_t d;
+    uint8_t qs[96];
+};
+
+layout(buffer_reference, std430) readonly buffer RefIQ3XXS {
+    block_iq3_xxs blocks[];
+};
+layout(buffer_reference, std430) readonly buffer RefF32 {
+    vec4 data[];
+};
+layout(buffer_reference, std430) buffer RefF32Out {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefIQ3XXS w;
+    RefF32 x;
+    RefF32Out dst;
+    uint in_dim;
+    uint out_dim;
+    uint n_tok;
+    uint pad;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+#include "iq3xxs_tables.inc"
+
+float f16_bits(uint16_t bits) {
+    return unpackFloat2x16(uint(bits)).x;
+}
+
+uint iq3xxs_signs(uint sign_code) {
+    return sign_code ^ ((bitCount(sign_code) & 1u) << 7u);
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.x;
+    const uint tok = gl_WorkGroupID.y;
+    if (row >= pc.out_dim || tok >= pc.n_tok) return;
+
+    const uint blocks_per_row = pc.in_dim / 256u;
+    const uint row_block = row * blocks_per_row;
+    const uint x_row = tok * pc.in_dim;
+    const uint pair = lane >> 3u;
+    const uint sublane = lane & 7u;
+    const uint grid_slot = sublane >= 4u ? 1u : 0u;
+    const uint grid_lane = sublane & 3u;
+
+    float sumf = 0.0f;
+    for (uint block = 0u; block < blocks_per_row; block++) {
+        const block_iq3_xxs b = pc.w.blocks[row_block + block];
+        const float d = f16_bits(b.d);
+        for (uint chunk = 0u; chunk < 8u; chunk++) {
+            const uint aux = uint(b.qs[64u + chunk * 4u + 0u]) |
+                             (uint(b.qs[64u + chunk * 4u + 1u]) << 8u) |
+                             (uint(b.qs[64u + chunk * 4u + 2u]) << 16u) |
+                             (uint(b.qs[64u + chunk * 4u + 3u]) << 24u);
+            const float scale = d * (float((aux >> 28u) & 15u) + 0.5f) / 2.0f;
+            const uint sign_code = (aux >> (7u * pair)) & 127u;
+            const uint signs = iq3xxs_signs(sign_code);
+            const uint grid_index = uint(b.qs[chunk * 8u + pair * 2u + grid_slot]);
+            const uint grid = IQ3XXS_GRID[grid_index];
+            const uint q = (grid >> (8u * grid_lane)) & 255u;
+            const float signed_q = (signs & (1u << sublane)) != 0u
+                ? -float(q) : float(q);
+            const uint value = chunk * 32u + pair * 8u + sublane;
+            const uint e = x_row + block * 256u + value;
+            sumf += scale * signed_q * pc.x.data[e / 4u][e & 3u];
+        }
+    }
+
+    const float total = subgroupAdd(sumf);
+    if (lane == 0u) pc.dst.data[tok * pc.out_dim + row] = total;
+}

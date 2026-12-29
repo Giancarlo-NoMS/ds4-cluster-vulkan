@@ -1,0 +1,316 @@
+// vk_attn_prefill_skip.comp — P4 (AUDIT-2026-08-18 §6.4): Sparse-Attention
+// Early Exit for the batched prefill/ubatch FlashAttention.
+//
+// Structural copy of vk_attn_prefill.comp, ONE difference: the key loop is
+// restructured into blocks of 32 (shared float s_blk[32], 128 B LDS):
+//   phase A: compute the block's scores (K loads + dot + mask, the K loads
+//            are unavoidable — the audit's note), store them in LDS, track
+//            bmax.
+//   skip:    if skip_tau > 0 && bmax < M - skip_tau -> the whole block's
+//            softmax mass is <= n_keys_block * e^-tau relative to the
+//            running max; `continue` (uniform branch: M is wave-uniform,
+//            so no divergence). Counter: skip_stat[0]++ total, [1]++ skipped.
+//   phase B: replay the stored scores in ORIGINAL order, applying the
+//            online-softmax + V updates with the SAME score values.
+//
+// BIT-EXACT vs the baseline at tau == 0 by construction: the dot/mask math
+// in phase A produces the same score, phase B consumes that exact stored
+// f32 value with the same per-key update sequence (M/S/O accumulation
+// order unchanged). tau > 0 omits <= block*e^-tau mass (tau=20, 32 keys:
+// 2e-8 rel); the skip condition uses M BEFORE the block so a skipped block
+// can never raise M, and the virtual sink fold after the loop is unchanged.
+// The score mask/causal/window semantics are byte-identical to the base.
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_NV_explicit_typecast : require
+
+layout(buffer_reference, std430) readonly buffer Bf32 { float v[]; };
+layout(buffer_reference, std430) readonly buffer Bf16 { float16_t v[]; };
+layout(buffer_reference, std430) readonly buffer Bf32v4 { vec4 data[]; };
+layout(buffer_reference, std430) readonly buffer Bf16v4 { f16vec4 data[]; };
+layout(buffer_reference, std430) buffer Bf32W { float v[]; };
+layout(buffer_reference, std430) buffer Bu32W { uint v[]; };
+
+layout(push_constant, std430) uniform PC {
+    Bf32 q;        // f32 [n_q][n_head][head_dim]
+    Bf32 raw;      // f32 keys (contiguous rows or ring)
+    Bf16 comp;     // f16 [n_comp][head_dim] (COMP_F16)
+    Bf32 comp32;   // f32 [n_comp][head_dim] (else; consumed f16-rounded)
+    Bf32 cmask;    // f32 [n_q][n_comp] explicit comp mask
+    Bf32 sinks;    // f32 [n_head] virtual sink scores
+    Bf32W dst;     // f32 [n_q][n_head][head_dim]
+    uint n_q;
+    uint pos0;         // query logical base position
+    uint first_kpos;   // raw key 0 logical position
+    uint n_kv;         // raw key rows
+    uint n_comp;       // compressed key rows
+    uint window;       // 0 = no window
+    uint ratio;        // compression ratio (comp visibility)
+    uint flags;        // bit0 RING, bit1 HAS_COMP, bit2 USE_COMP_MASK, bit3 COMP_F16
+    uint n_head;
+    uint head_dim;
+    uint raw_cap;      // ring capacity (RING)
+    uint raw_start;    // first ring slot (RING)
+    float scale;
+    /* P4 appended AFTER the 108-B baseline prefix (see the host struct
+     * comment): 4 bytes std430 padding then skip_stat @112, skip_tau @120. */
+    Bu32W skip_stat; /* u32[2] {blocks, skipped} (0 = no counter) */
+    float skip_tau;  /* skip blocks with bmax < M - skip_tau (0 = none) */
+} pc; /* 128 B */
+
+const float NEG_FLT_HALF = -1.7014118e+38; /* -FLT_MAX/2 */
+const float NEG_INF = -1.7014118e+38;
+
+/* RNE f16 rounding (RADV packHalf2x16 is RTZ; Metal half cast is RNE). */
+float f16r(float x) {
+    uint bits = floatBitsToUint(x);
+    const uint sign = (bits >> 16) & 0x8000u;
+    const int e = int((bits >> 23) & 0xffu) - 127 + 15;
+    const uint m = bits & 0x7fffffu;
+    uint h;
+    if (((bits >> 23) & 0xffu) == 0xffu) {
+        h = sign | 0x7c00u | (m != 0u ? 0x200u : 0u);
+    } else if (e >= 0x1f) {
+        h = sign | 0x7c00u;
+    } else if (e <= 0) {
+        const uint sm = m | 0x800000u;
+        const int shift = 14 - e;
+        if (shift >= 25) {
+            h = sign;
+        } else {
+            uint r = sm >> shift;
+            const uint rem = sm & ((1u << shift) - 1u);
+            const uint hbit = 1u << (shift - 1);
+            if (rem > hbit || (rem == hbit && (r & 1u) != 0u)) r++;
+            h = sign | r;
+        }
+    } else {
+        /* h++ (not OR of the rounded mantissa): RNE carry (0x3ff -> 0x400)
+         * must propagate into the exponent field, like the decode shader. */
+        h = (uint(e) << 10) | (m >> 13);
+        const uint rem = m & 0x1fffu;
+        if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) h++;
+        h = sign | h;
+    }
+    return unpackHalf2x16(h).x;
+}
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint qrow = gl_WorkGroupID.x;
+    const uint head = gl_WorkGroupID.y;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint hd = pc.head_dim;
+    const uint qpos = pc.pos0 + qrow;
+    const uint qbase = (qrow * pc.n_head + head) * hd;
+    const uint n_keys = pc.n_kv + pc.n_comp;
+
+    float q16[16];
+    {
+        const uint qo = qbase / 4u + lane * 4u;   /* lane owns 16 floats */
+        Bf32v4 q4 = Bf32v4(uint64_t(pc.q));
+        const vec4 qv0 = q4.data[qo + 0u];
+        const vec4 qv1 = q4.data[qo + 1u];
+        const vec4 qv2 = q4.data[qo + 2u];
+        const vec4 qv3 = q4.data[qo + 3u];
+        q16[0] = f16r(qv0.x); q16[1] = f16r(qv0.y);
+        q16[2] = f16r(qv0.z); q16[3] = f16r(qv0.w);
+        q16[4] = f16r(qv1.x); q16[5] = f16r(qv1.y);
+        q16[6] = f16r(qv1.z); q16[7] = f16r(qv1.w);
+        q16[8] = f16r(qv2.x); q16[9] = f16r(qv2.y);
+        q16[10] = f16r(qv2.z); q16[11] = f16r(qv2.w);
+        q16[12] = f16r(qv3.x); q16[13] = f16r(qv3.y);
+        q16[14] = f16r(qv3.z); q16[15] = f16r(qv3.w);
+    }
+
+    float M = NEG_FLT_HALF;
+    float S = 0.0f;
+    float O[16] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                    0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+
+    for (uint b0 = 0u; b0 < n_keys; b0 += 32u) {
+        const uint b1 = min(b0 + 32u, n_keys);
+
+        /* ---- phase A: block scores (K loads + dot + mask) ---- */
+        /* scores live in PER-LANE registers (sb[]): every lane computes the
+         * SAME score (dot is subgroupAdd'ed -> uniform), so there is no
+         * cross-lane sharing and NO LDS/barrier needed. A shared-memory
+         * round-trip here produced wrong output AND a device fault under
+         * -Os (compiler-visible reorder across the fence); per-lane
+         * registers make tau=0 == baseline bit-exact by construction. */
+        float sb[32];
+        float bmax = NEG_FLT_HALF;
+        for (uint k = b0; k < b1; k++) {
+            float krow[16];
+            uint kpos = 0u;
+            if (k < pc.n_kv) {
+                const uint vrow = ((pc.flags & 1u) != 0u)
+                                      ? (pc.raw_start + k) % pc.raw_cap
+                                      : k;
+                kpos = pc.first_kpos + k;
+                const uint ko = (vrow * hd) / 4u + lane * 4u;
+                const vec4 r0 = Bf32v4(uint64_t(pc.raw)).data[ko + 0u];
+                const vec4 r1 = Bf32v4(uint64_t(pc.raw)).data[ko + 1u];
+                const vec4 r2 = Bf32v4(uint64_t(pc.raw)).data[ko + 2u];
+                const vec4 r3 = Bf32v4(uint64_t(pc.raw)).data[ko + 3u];
+                krow[0] = f16r(r0.x); krow[1] = f16r(r0.y);
+                krow[2] = f16r(r0.z); krow[3] = f16r(r0.w);
+                krow[4] = f16r(r1.x); krow[5] = f16r(r1.y);
+                krow[6] = f16r(r1.z); krow[7] = f16r(r1.w);
+                krow[8] = f16r(r2.x); krow[9] = f16r(r2.y);
+                krow[10] = f16r(r2.z); krow[11] = f16r(r2.w);
+                krow[12] = f16r(r3.x); krow[13] = f16r(r3.y);
+                krow[14] = f16r(r3.z); krow[15] = f16r(r3.w);
+            } else {
+                const uint c = k - pc.n_kv;
+                const uint ko = (c * hd) / 4u + lane * 4u;
+                if ((pc.flags & 8u) != 0u) {
+                    const f16vec4 r0 = Bf16v4(uint64_t(pc.comp)).data[ko + 0u];
+                    const f16vec4 r1 = Bf16v4(uint64_t(pc.comp)).data[ko + 1u];
+                    const f16vec4 r2 = Bf16v4(uint64_t(pc.comp)).data[ko + 2u];
+                    const f16vec4 r3 = Bf16v4(uint64_t(pc.comp)).data[ko + 3u];
+                    krow[0] = float(r0.x); krow[1] = float(r0.y);
+                    krow[2] = float(r0.z); krow[3] = float(r0.w);
+                    krow[4] = float(r1.x); krow[5] = float(r1.y);
+                    krow[6] = float(r1.z); krow[7] = float(r1.w);
+                    krow[8] = float(r2.x); krow[9] = float(r2.y);
+                    krow[10] = float(r2.z); krow[11] = float(r2.w);
+                    krow[12] = float(r3.x); krow[13] = float(r3.y);
+                    krow[14] = float(r3.z); krow[15] = float(r3.w);
+                } else {
+                    const vec4 r0 = Bf32v4(uint64_t(pc.comp32)).data[ko + 0u];
+                    const vec4 r1 = Bf32v4(uint64_t(pc.comp32)).data[ko + 1u];
+                    const vec4 r2 = Bf32v4(uint64_t(pc.comp32)).data[ko + 2u];
+                    const vec4 r3 = Bf32v4(uint64_t(pc.comp32)).data[ko + 3u];
+                    krow[0] = f16r(r0.x); krow[1] = f16r(r0.y);
+                    krow[2] = f16r(r0.z); krow[3] = f16r(r0.w);
+                    krow[4] = f16r(r1.x); krow[5] = f16r(r1.y);
+                    krow[6] = f16r(r1.z); krow[7] = f16r(r1.w);
+                    krow[8] = f16r(r2.x); krow[9] = f16r(r2.y);
+                    krow[10] = f16r(r2.z); krow[11] = f16r(r2.w);
+                    krow[12] = f16r(r3.x); krow[13] = f16r(r3.y);
+                    krow[14] = f16r(r3.z); krow[15] = f16r(r3.w);
+                }
+            }
+
+            float dot = 0.0f;
+            for (uint i = 0u; i < 16u; i++) dot += q16[i] * krow[i];
+            dot = subgroupAdd(dot);
+            float score = dot * pc.scale;
+
+            if (k < pc.n_kv) {
+                const bool causal = kpos <= qpos;
+                const bool in_win = causal && (pc.window == 0u ||
+                                    qpos - kpos < pc.window);
+                if (!(causal && in_win)) score = NEG_INF;
+            } else {
+                const uint c = k - pc.n_kv;
+                if ((pc.flags & 4u) != 0u) {
+                    score += f16r(pc.cmask.v[qrow * pc.n_comp + c]);
+                } else if (pc.ratio != 0u && c >= (qpos + 1u) / pc.ratio) {
+                    score = NEG_INF;
+                }
+            }
+
+            sb[k - b0] = score;
+            bmax = max(bmax, score);
+        }
+
+        /* ---- P4 early exit: whole block below M - tau ----
+         * (bmax and M are wave-uniform -> uniform branch, no divergence) */
+        if (pc.skip_tau > 0.0f && bmax < M - pc.skip_tau) {
+            if (lane == 0u && uint64_t(pc.skip_stat) != 0ul) {
+                atomicAdd(pc.skip_stat.v[0], 1u);
+                atomicAdd(pc.skip_stat.v[1], 1u);
+            }
+            continue;
+        }
+        if (lane == 0u && uint64_t(pc.skip_stat) != 0ul)
+            atomicAdd(pc.skip_stat.v[0], 1u);
+
+        /* ---- phase B: replay the block in ORIGINAL order ---- */
+        for (uint k = b0; k < b1; k++) {
+            const float score = sb[k - b0];
+            uint vrow = k;
+            if (k < pc.n_kv) {
+                vrow = ((pc.flags & 1u) != 0u) ? (pc.raw_start + k) % pc.raw_cap : k;
+            } else {
+                vrow = k - pc.n_kv;
+            }
+
+            const float m2 = max(M, score);
+            const float ms = exp(M - m2);
+            const float vs = exp(score - m2);
+            S = S * ms + vs;
+            for (uint i = 0u; i < 16u; i++) O[i] *= ms;
+            if (score > -1.0e30f) {
+                const uint vo = (vrow * hd) / 4u + lane * 4u;
+                if (k < pc.n_kv) {
+                    const vec4 r0 = Bf32v4(uint64_t(pc.raw)).data[vo + 0u];
+                    const vec4 r1 = Bf32v4(uint64_t(pc.raw)).data[vo + 1u];
+                    const vec4 r2 = Bf32v4(uint64_t(pc.raw)).data[vo + 2u];
+                    const vec4 r3 = Bf32v4(uint64_t(pc.raw)).data[vo + 3u];
+                    O[0] += vs * f16r(r0.x); O[1] += vs * f16r(r0.y);
+                    O[2] += vs * f16r(r0.z); O[3] += vs * f16r(r0.w);
+                    O[4] += vs * f16r(r1.x); O[5] += vs * f16r(r1.y);
+                    O[6] += vs * f16r(r1.z); O[7] += vs * f16r(r1.w);
+                    O[8] += vs * f16r(r2.x); O[9] += vs * f16r(r2.y);
+                    O[10] += vs * f16r(r2.z); O[11] += vs * f16r(r2.w);
+                    O[12] += vs * f16r(r3.x); O[13] += vs * f16r(r3.y);
+                    O[14] += vs * f16r(r3.z); O[15] += vs * f16r(r3.w);
+                } else {
+                    if ((pc.flags & 8u) != 0u) {
+                        const f16vec4 r0 = Bf16v4(uint64_t(pc.comp)).data[vo + 0u];
+                        const f16vec4 r1 = Bf16v4(uint64_t(pc.comp)).data[vo + 1u];
+                        const f16vec4 r2 = Bf16v4(uint64_t(pc.comp)).data[vo + 2u];
+                        const f16vec4 r3 = Bf16v4(uint64_t(pc.comp)).data[vo + 3u];
+                        O[0] += vs * float(r0.x); O[1] += vs * float(r0.y);
+                        O[2] += vs * float(r0.z); O[3] += vs * float(r0.w);
+                        O[4] += vs * float(r1.x); O[5] += vs * float(r1.y);
+                        O[6] += vs * float(r1.z); O[7] += vs * float(r1.w);
+                        O[8] += vs * float(r2.x); O[9] += vs * float(r2.y);
+                        O[10] += vs * float(r2.z); O[11] += vs * float(r2.w);
+                        O[12] += vs * float(r3.x); O[13] += vs * float(r3.y);
+                        O[14] += vs * float(r3.z); O[15] += vs * float(r3.w);
+                    } else {
+                        const vec4 r0 = Bf32v4(uint64_t(pc.comp32)).data[vo + 0u];
+                        const vec4 r1 = Bf32v4(uint64_t(pc.comp32)).data[vo + 1u];
+                        const vec4 r2 = Bf32v4(uint64_t(pc.comp32)).data[vo + 2u];
+                        const vec4 r3 = Bf32v4(uint64_t(pc.comp32)).data[vo + 3u];
+                        O[0] += vs * f16r(r0.x); O[1] += vs * f16r(r0.y);
+                        O[2] += vs * f16r(r0.z); O[3] += vs * f16r(r0.w);
+                        O[4] += vs * f16r(r1.x); O[5] += vs * f16r(r1.y);
+                        O[6] += vs * f16r(r1.z); O[7] += vs * f16r(r1.w);
+                        O[8] += vs * f16r(r2.x); O[9] += vs * f16r(r2.y);
+                        O[10] += vs * f16r(r2.z); O[11] += vs * f16r(r2.w);
+                        O[12] += vs * f16r(r3.x); O[13] += vs * f16r(r3.y);
+                        O[14] += vs * f16r(r3.z); O[15] += vs * f16r(r3.w);
+                    }
+                }
+            }
+            M = m2;
+        }
+    }
+
+    /* virtual sink score: zero V contribution (Metal: after all keys) */
+    {
+        const float s = lane == 0u ? pc.sinks.v[head] : NEG_FLT_HALF;
+        const float sink = subgroupMax(s);
+        const float m2 = max(M, sink);
+        const float ms = exp(M - m2);
+        const float vs = exp(sink - m2);
+        S = S * ms + vs;
+        for (uint i = 0u; i < 16u; i++) O[i] *= ms;
+        M = m2;
+    }
+
+    const float inv = S == 0.0f ? 0.0f : 1.0f / S;
+    for (uint i = 0u; i < 16u; i++)
+        pc.dst.v[qbase + lane * 16u + i] = O[i] * inv;
+}

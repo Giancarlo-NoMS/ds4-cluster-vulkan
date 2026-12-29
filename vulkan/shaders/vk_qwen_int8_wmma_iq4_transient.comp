@@ -1,0 +1,174 @@
+// Diagnostic transient IQ4_NL -> INT8-WMMA producer.
+//
+// The compressed GGUF block is decoded into a 32x16 signed-int8 tile in LDS
+// for each output tile and K32 block.  The tile is then consumed by two
+// 16x16x16 INT8 cooperative-matrix products.  This is benchmark-only: no
+// persistent decoded representation or model integration is provided here.
+
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_NV_explicit_typecast : require
+
+struct block_iq4_nl { uint16_t d; uint8_t qs[16]; };
+struct block_q8_0 { uint16_t d; int8_t qs[32]; };
+
+layout(buffer_reference, std430) readonly buffer RefIQ4 {
+    block_iq4_nl blocks[];
+};
+layout(buffer_reference, std430) readonly buffer RefQ8_0 {
+    block_q8_0 blocks[];
+};
+layout(buffer_reference, std430) writeonly buffer RefF32 {
+    float data[];
+};
+
+layout(push_constant, std430) uniform PC {
+    RefQ8_0 a;       // canonical Q8_0 [M x (K/32)] activation blocks
+    uint64_t weights_addr; // compressed IQ4_NL [N x (K/32)] rows
+    uint64_t unused_scale;
+    RefF32 dst;      // fp32 [M x N]
+    uint m;
+    uint n;
+    uint k;
+    uint mp;
+    uint np;
+    uint kp;
+    uint blocks;
+} pc;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> cm_a;
+coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> cm_b;
+coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cm_c;
+
+const int kvalues_iq4nl[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113);
+
+shared int8_t a_tile[256];
+shared int8_t b_tile[512];
+shared uint16_t b_d[16];
+shared int block_dot[256];
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint tile_col = gl_WorkGroupID.x;
+    const uint tile_row = gl_WorkGroupID.y;
+    const uint row0 = tile_row * 16u;
+    const uint col0 = tile_col * 16u;
+    if (row0 >= pc.m || col0 >= pc.n) return;
+
+    float acc[8];
+    for (uint j = 0u; j < 8u; j++) acc[j] = 0.0f;
+
+    for (uint block = 0u; block < pc.blocks; block++) {
+        /* Decode the 16 output-column IQ4 blocks into B[K=32][N=16]. */
+        for (uint c = lane; c < 16u; c += 32u) {
+            const uint64_t addr = pc.weights_addr +
+                (uint64_t(col0 + c) * uint64_t(pc.blocks) + block) * 18u;
+            b_d[c] = RefIQ4(addr).blocks[0].d;
+        }
+        for (uint e = lane; e < 16u * 18u; e += 32u) {
+            const uint c = e / 18u;
+            const uint byte = e % 18u;
+            const uint64_t addr = pc.weights_addr +
+                (uint64_t(col0 + c) * uint64_t(pc.blocks) + block) * 18u;
+            const block_iq4_nl wb = RefIQ4(addr).blocks[0];
+            if (byte >= 2u) {
+                const uint packed = uint(wb.qs[byte - 2u]);
+                const uint qbyte = byte - 2u;
+                /* IQ4_NL stores values 0..15 in all low nibbles, then
+                 * values 16..31 in the corresponding high nibbles. */
+                b_tile[qbyte * 16u + c] =
+                    int8_t(kvalues_iq4nl[packed & 15u]);
+                b_tile[(16u + qbyte) * 16u + c] =
+                    int8_t(kvalues_iq4nl[packed >> 4u]);
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+
+        /* Stage the first K=16 activation half, with zero rows for an
+         * unaligned diagnostic M tail. */
+        for (uint j = 0u; j < 8u; j++) {
+            const uint e = lane * 8u + j;
+            const uint r = e / 16u;
+            const uint c = e & 15u;
+            const uint row = row0 + r;
+            if (row < pc.m) {
+                const block_q8_0 ab = pc.a.blocks[row * pc.blocks + block];
+                a_tile[e] = ab.qs[c];
+            } else {
+                a_tile[e] = int8_t(0);
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+        cm_c = coopmat<int, gl_ScopeSubgroup, 16, 16,
+                       gl_MatrixUseAccumulator>(0);
+        coopMatLoad(cm_a, a_tile, 0u, 16u,
+                    gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(cm_b, b_tile, 0u, 16u,
+                    gl_CooperativeMatrixLayoutRowMajor);
+        cm_c = coopMatMulAdd(cm_a, cm_b, cm_c);
+
+        /* Second K=16 half of this original K32 block. */
+        for (uint j = 0u; j < 8u; j++) {
+            const uint e = lane * 8u + j;
+            const uint r = e / 16u;
+            const uint c = e & 15u;
+            const uint row = row0 + r;
+            if (row < pc.m) {
+                const block_q8_0 ab = pc.a.blocks[row * pc.blocks + block];
+                a_tile[e] = ab.qs[16u + c];
+            } else {
+                a_tile[e] = int8_t(0);
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+        coopMatLoad(cm_a, a_tile, 0u, 16u,
+                    gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(cm_b, b_tile, 256u, 16u,
+                    gl_CooperativeMatrixLayoutRowMajor);
+        cm_c = coopMatMulAdd(cm_a, cm_b, cm_c);
+        coopMatStore(cm_c, block_dot, 0u, 16u,
+                     gl_CooperativeMatrixLayoutRowMajor);
+        memoryBarrierShared();
+        barrier();
+
+        for (uint j = 0u; j < 8u; j++) {
+            const uint e = lane * 8u + j;
+            const uint r = e / 16u;
+            const uint c = e & 15u;
+            const uint row = row0 + r;
+            if (row < pc.m) {
+                const float as = unpackFloat2x16(uint(
+                    pc.a.blocks[row * pc.blocks + block].d)).x;
+                const float bs = unpackFloat2x16(uint(b_d[c])).x;
+                precise float scale = as * bs;
+                precise float contribution = scale * float(block_dot[e]);
+                acc[j] += contribution;
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+
+    for (uint j = 0u; j < 8u; j++) {
+        const uint e = lane * 8u + j;
+        const uint r = e / 16u;
+        const uint c = e & 15u;
+        const uint row = row0 + r;
+        if (row < pc.m && col0 + c < pc.n)
+            pc.dst.data[row * pc.n + col0 + c] = acc[j];
+    }
+}
